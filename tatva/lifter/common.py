@@ -17,34 +17,26 @@
 
 from __future__ import annotations
 
-from typing import (
-    Any,
-    Generator,
-    Generic,
-    Hashable,
-    Mapping,
-    Sequence,
-    Set,
-    TypeAlias,
-    TypeVar,
-)
+from collections.abc import Generator, Hashable, Mapping, Sequence
+from typing import Any
 from uuid import uuid4
 
 import numpy as np
 from jax.typing import ArrayLike
 
-__all__ = ["RuntimeValue", "LifterError"]
+__all__ = [
+    "LifterError",
+    "RuntimeValue",
+]
 
-T = TypeVar("T", bound=ArrayLike)
-
-RuntimeValueMap: TypeAlias = dict[Hashable, Any]
+type RuntimeValueMap = dict[Hashable, Any]
 
 
 class LifterError(ValueError):
     """Error raised when there is a problem with the lifter, e.g., missing runtime values."""
 
 
-class RuntimeValue(Generic[T]):
+class RuntimeValue[T: ArrayLike]:
     """Descriptor for a constraint value that must be provided at runtime.
 
     Args:
@@ -94,7 +86,7 @@ def _iter_runtime_values(
         return
 
     # list / tuple / set (but not str/bytes)
-    if isinstance(obj, (Sequence, Set)) and not isinstance(
+    if isinstance(obj, (Sequence, set)) and not isinstance(
         obj, (str, bytes, bytearray)
     ):
         for v in obj:

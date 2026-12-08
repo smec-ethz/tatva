@@ -18,8 +18,9 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 from dataclasses import replace
-from typing import Callable, NamedTuple, ParamSpec, overload
+from typing import NamedTuple, ParamSpec, overload
 
 import jax
 import jax.numpy as jnp
@@ -621,7 +622,7 @@ class AllreducePlan:
         _comm = self._comm
 
         def fn(x_owned: Array) -> Array:
-            if isinstance(x_owned, jax.core.Tracer):
+            if isinstance(x_owned, jax.core.Tracer):  # ty: ignore[possibly-missing-submodule]
                 raise TypeError(
                     "make_allgather returns a function that uses MPI.Allgatherv "
                     "directly and cannot be called inside jax.jit. Call it in the "
