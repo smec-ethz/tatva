@@ -7,7 +7,7 @@ jobs:
   run-test:
     strategy:
       matrix:
-        python-version: [3.11, 3.12]
+        python-version: [3.12, 3.14]
         os: [ubuntu-latest]
       fail-fast: false
     runs-on: ${{ matrix.os }}
@@ -24,6 +24,13 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           python -m pip install '.[dev]'
+
+      - name: Check formatting with Ruff
+        run: ruff format --check tatva tests
+
+      - name: Report type diagnostics with ty
+        continue-on-error: true
+        run: ty check --python "$(command -v python)" --output-format github
 
       - name: Test with pytest
         run: |

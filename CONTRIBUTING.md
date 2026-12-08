@@ -27,6 +27,22 @@ Write clean and correct code. Focus on how to solve the problem accurately.
 * Make sure your code compiles and runs successfully on Linux.
 * Add tests to prove your solution works correctly.
 
+### Formatting, type checking, and tests
+
+In a Python 3.12 or newer virtual environment, install the development tools and
+run the checks from the repository root.
+
+```sh
+python -m pip install -e '.[dev]'
+ruff format --check tatva tests
+ty check
+python -m pytest
+```
+
+Run `ruff format tatva tests` to apply formatting. ty checks the `tatva` package
+using the active Python environment. CI enforces Ruff formatting and reports ty
+diagnostics while the existing type errors are resolved.
+
 ### Guidelines for AI Tools
 
 You can use AI tools to help you write code, but you must keep this assistance under your own judgment and responsibility. 
