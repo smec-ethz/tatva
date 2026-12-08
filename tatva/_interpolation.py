@@ -17,9 +17,35 @@
 
 """Host-side point location and fixed interpolation stencils.
 
-Only the finished stencil is needed for runtime JAX evaluation. Bounding boxes
-are conservative for the linear simplex and multilinear tensor-product elements
-supported here; higher-order geometry needs a different bounding strategy.
+For repeated interpolation at fixed physical points, build a stencil once with
+``Operator.make_interpolate`` and reuse it with different nodal fields. This example uses
+a 2D operator ``op`` and a nodal field ``nodal_values``.
+
+    import jax
+    import jax.numpy as jnp
+
+    points = jnp.array([[0.2, 0.1], [0.4, 0.8]])
+    interpolate = jax.jit(op.make_interpolate(points))
+    point_values = interpolate(nodal_values)
+
+Fixed stencils support ``Tri3``, ``Quad4``, ``Tetrahedron4``, and ``Hexahedron8`` in their
+full spatial dimension, including distorted quads and hexes. Stencil construction requires
+concrete mesh coordinates, connectivity, and points and must run outside JAX
+transformations. Rebuild the stencil when any of these inputs change. The callable stores
+node indices and shape-function weights and maps values shaped ``(n_mesh_nodes, ...)`` to
+``(n_points, ...)``. It supports JIT, ``vmap``, and differentiation with respect to nodal
+values.
+
+Point location uses conservative bounding boxes for linear simplex and multilinear
+tensor-product geometry. Higher-order geometry needs a different bounding strategy. If
+several elements contain a point, the stencil uses the lowest element index. Construction
+raises ``RuntimeError`` if a point lies outside the mesh or no candidate yields a valid
+inverse mapping.
+
+For live points or geometry, ``Operator.interpolate(nodal_values, points)`` uses a
+separate JAX implementation for 2D ``Tri3`` meshes. It supports dynamic points, geometry,
+and nodal values under JIT and ``vmap``. Points outside the mesh return ``NaN`` in eager
+and compiled execution.
 """
 
 from __future__ import annotations
@@ -32,33 +58,39 @@ import jax
 import jax.core
 import jax.numpy as jnp
 import numpy as np
+from jax import Array
+from numpy.typing import NDArray
 
 from tatva.element import Element, Hexahedron8, Quad4, Tetrahedron4, Tri3
 
 _BATCH_SIZE = 1024
-_ELEMENT_SHAPES = {
-    Tri3: (3, 2),
-    Quad4: (4, 2),
-    Tetrahedron4: (4, 3),
-    Hexahedron8: (8, 3),
-}
 
 
 @dataclass
 class _AABBTree:
-    lower: np.ndarray
-    upper: np.ndarray
-    indices: np.ndarray | None = None
+    """Index element bounding boxes for host-side point location.
+
+    Each node stores the axis-aligned bounds of its subtree. Internal nodes split
+    the element boxes at the median center along the axis with the widest spread.
+    Queries skip subtrees whose bounds exclude the point and yield indices of
+    matching element boxes for subsequent inverse mapping.
+    """
+
+    lower: NDArray
+    upper: NDArray
+    indices: NDArray | None = None
     left: _AABBTree | None = None
     right: _AABBTree | None = None
 
     @classmethod
     def build(
-        cls, lower: np.ndarray, upper: np.ndarray, indices: np.ndarray | None = None
+        cls, lower: NDArray, upper: NDArray, indices: NDArray | None = None
     ) -> _AABBTree:
+        """Build a tree from the bounds of all or selected elements."""
         if indices is None:
             indices = np.arange(len(lower))
         node = cls(lower[indices].min(axis=0), upper[indices].max(axis=0))
+
         if len(indices) <= 16:
             node.indices = indices
         else:
@@ -68,13 +100,16 @@ class _AABBTree:
             middle = len(indices) // 2
             node.left = cls.build(lower, upper, indices[order[:middle]])
             node.right = cls.build(lower, upper, indices[order[middle:]])
+
         return node
 
     def candidates(
-        self, point: np.ndarray, lower: np.ndarray, upper: np.ndarray
+        self, point: NDArray, lower: NDArray, upper: NDArray
     ) -> Iterator[int]:
+        """Yield indices of elements whose bounding boxes contain the point."""
         if np.any(point < self.lower) or np.any(point > self.upper):
             return
+
         if self.indices is not None:
             ids = self.indices
             inside = np.all((point >= lower[ids]) & (point <= upper[ids]), axis=1)
@@ -88,15 +123,15 @@ class _AABBTree:
 @partial(jax.jit, static_argnames=("element",))
 def _candidate_weights(
     element: Element,
-    points: jax.Array,
-    coords: jax.Array,
-    physical_tolerance: jax.Array,
-    reference_tolerance: jax.Array,
-) -> tuple[jax.Array, jax.Array]:
+    points: Array,
+    coords: Array,
+    physical_tolerance: Array,
+    reference_tolerance: Array,
+) -> tuple[Array, Array]:
     """Inverse-map a fixed-size batch without compiling for each candidate count."""
     simplex = type(element) in (Tri3, Tetrahedron4)
 
-    def locate(point, nodes, tolerance):
+    def locate(point: Array, nodes: Array, tolerance: Array) -> tuple[Array, Array]:
         # Center coordinates to avoid cancellation in the physical map and its
         # derivative when the entire mesh is far from the origin.
         target = point - nodes[0]
@@ -111,6 +146,8 @@ def _candidate_weights(
                 jnp.sum(xi) <= 1 + reference_tolerance
             )
         else:
+            # Use Newton's method with backtracking to recover reference coordinates
+            # because the map to physical coordinates can be nonlinear for quads and hexes.
             xi0 = jnp.zeros(point.shape, dtype=nodes.dtype)
 
             def condition(state):
@@ -157,19 +194,28 @@ def _candidate_weights(
 
 
 def make_interpolator(
-    element: Element, coords: jax.Array, elements: jax.Array, points: jax.Array
-) -> Callable[[jax.Array], jax.Array]:
-    """Construct a stencil on the host, returning a geometry-free JAX callable."""
-    if type(element) not in _ELEMENT_SHAPES:
+    element: Element, coords: Array, elements: Array, points: Array
+) -> Callable[[Array], Array]:
+    """Construct a stencil on the host, returning a geometry-free JAX callable.
+
+    Args:
+        element: The reference element type for interpolation.
+        coords: Mesh coordinates of shape (n_nodes, dimension).
+        elements: Mesh connectivity of shape (n_elements, nodes_per_element).
+        points: Interpolation points of shape (n_points, dimension).
+    """
+    if type(element) not in (Tri3, Quad4, Tetrahedron4, Hexahedron8):
         raise NotImplementedError(
             "Static interpolation supports Tri3, Quad4, Tetrahedron4, and Hexahedron8."
         )
+
     if any(isinstance(x, jax.core.Tracer) for x in (coords, elements, points)):
         raise ValueError(
             "Interpolation construction requires concrete mesh coordinates and points; "
             "call make_interpolate outside JAX transformations, then transform its result."
         )
-    nodes_per_element, dimension = _ELEMENT_SHAPES[type(element)]  # ty: ignore[invalid-argument-type]
+
+    nodes_per_element, dimension = element._reference_nodes().shape
     coords_np, elements_np, points_np = (
         np.asarray(coords),
         np.asarray(elements),
@@ -200,10 +246,12 @@ def make_interpolator(
     lower, upper = element_coords.min(axis=1), element_coords.max(axis=1)
     diameter = np.linalg.norm(upper - lower, axis=1)
     magnitude = np.max(np.abs(element_coords), axis=(1, 2))
+
     eps = np.finfo(dtype).eps
     reference_tolerance = max(1e-10, 32 * eps)
     tolerance = reference_tolerance * diameter + 8 * eps * magnitude
     lower, upper = lower - tolerance[:, None], upper + tolerance[:, None]
+
     tree = _AABBTree.build(lower, upper)
     selected = np.full(len(points_np), len(elements_np), dtype=np.int64)
     weights = np.empty((len(points_np), nodes_per_element), dtype=dtype)
@@ -214,6 +262,7 @@ def make_interpolator(
         # last batch. Only real entries participate in stencil selection.
         pids = np.pad(np.asarray(point_ids), (0, _BATCH_SIZE - count), mode="edge")
         eids = np.pad(np.asarray(element_ids), (0, _BATCH_SIZE - count), mode="edge")
+
         valid, batch_weights = _candidate_weights(
             element,
             jnp.asarray(points_np[pids]),
@@ -222,6 +271,9 @@ def make_interpolator(
             jnp.asarray(reference_tolerance, dtype=dtype),
         )
         valid, batch_weights = np.asarray(valid), np.asarray(batch_weights)
+
+        # Keep the weights from the lowest-index valid element for each point,
+        # so points on shared boundaries are resolved consistently across batches.
         for i in np.flatnonzero(valid[:count]):
             pid, eid = pids[i], eids[i]
             if eid < selected[pid]:
@@ -252,10 +304,11 @@ def make_interpolator(
     fixed_weights = jnp.asarray(weights)
     n_nodes = len(coords_np)
 
-    def interpolate(values: jax.Array) -> jax.Array:
+    def interpolate(values: Array) -> Array:
         values = jnp.asarray(values)
         if values.ndim == 0 or values.shape[0] != n_nodes:
             raise ValueError(f"Nodal values must have shape ({n_nodes}, ...).")
+        # NOTE: possible optimization, not using jnp.einsum
         return jnp.einsum("pa,pa...->p...", fixed_weights, values[node_indices])
 
     return interpolate

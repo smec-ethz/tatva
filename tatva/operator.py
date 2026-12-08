@@ -432,19 +432,19 @@ class Operator(Generic[ElementT]):
         """Build a fixed interpolation stencil on the host.
 
         Supports Tri3, Quad4, Tetrahedron4, and Hexahedron8 in their full spatial
-        dimension. Mesh geometry and ``points`` (shape ``(n_points, n_dim)``)
-        must be concrete: call this method outside JAX transformations. Rebuild
-        the callable if the mesh geometry or points change.
+        dimension. Mesh geometry and ``points`` (shape ``(n_points, n_dim)``) must be
+        concrete: call this method outside JAX transformations. Rebuild the callable if
+        the mesh geometry or points change.
 
-        The returned callable accepts nodal values shaped ``(n_mesh_nodes, ...)``
-        and returns values shaped ``(n_points, ...)``. It supports JIT, vmap,
-        and differentiation with respect to nodal values, and captures only
-        node indices and shape-function weights.
+        The returned callable accepts nodal values shaped ``(n_mesh_nodes, ...)`` and
+        returns values shaped ``(n_points, ...)``. It supports JIT, vmap, and
+        differentiation with respect to nodal values, and captures only node indices and
+        shape-function weights.
 
-        Containment uses a reference tolerance of ``max(1e-10, 32 * eps)``
-        and a physical tolerance scaled by element size and coordinate magnitude.
-        Shared boundaries select the lowest containing element index. Points
-        outside the mesh or with failed inverse mappings raise RuntimeError.
+        Containment uses a reference tolerance of ``max(1e-10, 32 * eps)`` and a physical
+        tolerance scaled by element size and coordinate magnitude. Shared boundaries
+        select the lowest containing element index. Points outside the mesh or with failed
+        inverse mappings raise RuntimeError.
 
         Example:
             >>> interpolate = jax.jit(operator.make_interpolate(points))
@@ -457,14 +457,14 @@ class Operator(Generic[ElementT]):
     def interpolate(self, arg: jax.Array, points: jax.Array) -> jax.Array:
         """Interpolate a Tri3 field at live physical points using only JAX.
 
-        Supports dynamic points, geometry, and nodal values under JIT and vmap.
-        Values have shape ``(n_mesh_nodes, ...)``, points ``(n_points, 2)``, and
-        the result ``(n_points, ...)``. Points outside the mesh return NaN in
-        both eager and transformed execution. Derivatives are local to the
-        selected triangle; element selection is discrete.
+        Supports dynamic points, geometry, and nodal values under JIT and vmap. Values
+        have shape ``(n_mesh_nodes, ...)``, points ``(n_points, 2)``, and the result
+        ``(n_points, ...)``. Points outside the mesh return NaN in both eager and
+        transformed execution. Derivatives are local to the selected triangle; element
+        selection is discrete.
 
-        For fixed points, or other supported element types, construct and reuse
-        a host-side stencil with ``make_interpolate(points)`` instead.
+        For fixed points, or other supported element types, construct and reuse a
+        host-side stencil with ``make_interpolate(points)`` instead.
         """
         if type(self.element) is not Tri3:
             raise NotImplementedError(
@@ -477,6 +477,7 @@ class Operator(Generic[ElementT]):
             )
         if self.mesh.elements.shape[1] != 3:
             raise ValueError("Mesh connectivity width does not match Tri3.")
+
         arg, points = jnp.asarray(arg), jnp.asarray(points)
         if arg.ndim == 0 or arg.shape[0] != self.mesh.coords.shape[0]:
             raise ValueError(
@@ -491,12 +492,15 @@ class Operator(Generic[ElementT]):
         valid = element_indices >= 0
         node_indices = self.mesh.elements[jnp.where(valid, element_indices, 0)]
         coords = self.mesh.coords[node_indices]
+
         jacobian = jnp.swapaxes(coords[:, 1:] - coords[:, :1], -1, -2)
         xi = jnp.linalg.solve(jacobian, (points - coords[:, 0])[..., None])[..., 0]
         weights = jnp.concatenate([1 - jnp.sum(xi, axis=1, keepdims=True), xi], axis=1)
         interpolated = jnp.einsum("pa,pa...->p...", weights, arg[node_indices])
+
         valid = valid & jnp.all(jnp.isfinite(weights), axis=1)
         mask = valid.reshape((points.shape[0],) + (1,) * (interpolated.ndim - 1))
+
         return jnp.where(mask, interpolated, jnp.nan)
 
     def _replace(self, **changes: Any) -> Self:
