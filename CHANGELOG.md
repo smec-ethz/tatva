@@ -5,6 +5,13 @@ from conventional commits.
 All notable changes to this project will be documented here, following
 [Semantic Versioning](https://semver.org/).
 
+## [0.12.0](https://github.com/smec-ethz/tatva/compare/v0.11.7...v0.12.0) (2026-12-08)
+
+
+### Miscellaneous Chores
+
+* trigger release 0.12.0 ([1eaa9b9](https://github.com/smec-ethz/tatva/commit/1eaa9b91b7b8ad18e3c47ed0c55269c69396493e))
+
 ## [0.11.7](https://github.com/smec-ethz/tatva/compare/v0.11.6...v0.11.7) (2026-11-21)
 
 
