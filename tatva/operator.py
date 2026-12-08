@@ -18,21 +18,10 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
 from functools import partial
-from typing import (
-    TYPE_CHECKING,
-    Any,
-    Callable,
-    Concatenate,
-    Generic,
-    ParamSpec,
-    Self,
-    TypeAlias,
-    TypeVar,
-    cast,
-)
+from typing import TYPE_CHECKING, Any, Concatenate, Self, cast
 
 import jax
 import jax.numpy as jnp
@@ -48,26 +37,26 @@ if TYPE_CHECKING:
     from tatva.lifter import Lifter
     from tatva.sparse import ColoredMatrix
 
-P = ParamSpec("P")
-RT = TypeVar("RT", bound=jax.Array | tuple, covariant=True)
-ElementT = TypeVar("ElementT", bound=Element)
-Numeric: TypeAlias = float | int | jnp.number
+type RT_co = jax.Array | tuple
+Numeric = float | int | jnp.number
 
 
-MappableOverElementsAndQuads: TypeAlias = Callable[Concatenate[jax.Array, P], RT]
+type MappableOverElementsAndQuads[**P, RT: RT_co] = Callable[
+    Concatenate[jax.Array, P], RT
+]
 """A Callable that takes a quadrature point (xi) as the first argument, followed by any
 number of additional arguments (P.args and P.kwargs), and returns a jax.Array or a tuple.
 This is the type of function that can be mapped over elements and quadrature points using
 the `Operator.map` method.
 """
 
-MappableOverElements: TypeAlias = Callable[P, RT]
+type MappableOverElements[**P, RT: RT_co] = Callable[P, RT]
 """A Callable that takes any number of arguments (P.args and P.kwargs) and returns a
 jax.Array or a tuple. This is the type of function that can be mapped over elements using
 `Operator.map_over_elements` method.
 """
 
-MappedCallable: TypeAlias = Callable[P, RT]
+type MappedCallable[**P, RT: RT_co] = Callable[P, RT]
 """A Callable that takes any number of arguments (P.args and P.kwargs) and returns a
 jax.Array or a tuple. This is the type of function returned by the `Operator.map` and
 `Operator.map_over_elements` methods.
@@ -76,7 +65,7 @@ jax.Array or a tuple. This is the type of function returned by the `Operator.map
 
 @jax.tree_util.register_dataclass
 @dataclass(frozen=True)
-class Operator(Generic[ElementT]):
+class Operator[ElementT: Element]:
     """A class that provides an Operator for finite element method (FEM) assembly.
 
     Args:
@@ -105,9 +94,9 @@ class Operator(Generic[ElementT]):
     """
 
     mesh: Mesh
-    element: ElementT = field(metadata=dict(static=True))
-    batch_size: int | None = field(metadata=dict(static=True), default=None)
-    cache_weights: bool = field(metadata=dict(static=True), default=False)
+    element: ElementT = field(metadata={"static": True})
+    batch_size: int | None = field(metadata={"static": True}, default=None)
+    cache_weights: bool = field(metadata={"static": True}, default=False)
 
     def __post_init__(self) -> None:
         # run initialization checks to ensure mesh/element compatibility and basic
@@ -159,7 +148,7 @@ class Operator(Generic[ElementT]):
         if not jnp.issubdtype(elements.dtype, jnp.integer):
             raise TypeError("Mesh element connectivity must contain integer indices.")
 
-        if not isinstance(elements, (jax.core.Tracer, jax.stages.ArgInfo)):
+        if not isinstance(elements, (jax.core.Tracer, jax.stages.ArgInfo)):  # ty: ignore[possibly-missing-submodule]
             # min/max checks cannot be performed while tracing and lowering stage
             flat_elements = elements.ravel()
             if flat_elements.min() < 0:
@@ -183,7 +172,7 @@ class Operator(Generic[ElementT]):
         if self.cache_weights:
             # if cache_weights is True, we have computed the integration weights in
             # __post_init__ and stored them in _det_J_elements_weights
-            return self._det_J_elements_weights  # pyright: ignore[reportAttributeAccessIssue]
+            return self._det_J_elements_weights  # ty: ignore[missing-attribute]
         else:
 
             def _get_det_J(xi: jax.Array, el_nodal_coords: jax.Array) -> jax.Array:
@@ -224,7 +213,7 @@ class Operator(Generic[ElementT]):
             batch_size=self.batch_size,
         )
 
-    def map(
+    def map[**P, RT: RT_co](
         self,
         func: MappableOverElementsAndQuads[P, RT],
         *,
@@ -267,7 +256,7 @@ class Operator(Generic[ElementT]):
 
         return _mapped
 
-    def map_over_elements(
+    def map_over_elements[**P, RT: RT_co](
         self,
         func: MappableOverElements[P, RT],
         *,

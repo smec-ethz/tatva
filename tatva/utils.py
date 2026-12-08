@@ -17,8 +17,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from functools import wraps
-from typing import TYPE_CHECKING, Callable, Concatenate, ParamSpec, overload
+from typing import TYPE_CHECKING, Concatenate, overload
 
 import jax
 import jax.numpy as jnp
@@ -32,11 +33,9 @@ if TYPE_CHECKING:
     from tatva.operator import Operator
     from tatva.sparse import ColoredMatrix
 
-P = ParamSpec("P")
-
 
 @overload
-def virtual_work_to_residual(
+def virtual_work_to_residual[**P](
     fn: Callable[Concatenate[Array, P], Array],
     /,
     *,
@@ -48,7 +47,7 @@ def virtual_work_to_residual(
 
 
 @overload
-def virtual_work_to_residual(
+def virtual_work_to_residual[**P](
     *,
     test_arr: ArrayLike | None = None,
     test_shape: tuple[int, ...] | None = None,
@@ -57,7 +56,7 @@ def virtual_work_to_residual(
 ) -> Callable[[Callable[Concatenate[Array, P], Array]], Callable[P, Array]]: ...
 
 
-def virtual_work_to_residual(
+def virtual_work_to_residual[**P](
     fn=None,
     /,
     *,

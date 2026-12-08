@@ -196,8 +196,7 @@ class Mesh:
                 n1 = node_id(i + 1, j)
                 n2 = node_id(i, j + 1)
                 n3 = node_id(i + 1, j + 1)
-                elements.append([n0, n1, n3])
-                elements.append([n0, n3, n2])
+                elements.extend(([n0, n1, n3], [n0, n3, n2]))
 
         if dim == 3:
             coords = jnp.hstack([coords, jnp.zeros((coords.shape[0], 1))])

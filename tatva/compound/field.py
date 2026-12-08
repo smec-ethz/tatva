@@ -21,7 +21,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from enum import IntEnum
 from math import prod
-from typing import TYPE_CHECKING, Self, TypeVar, overload
+from typing import TYPE_CHECKING, Self, overload
 
 import jax.numpy as jnp
 import numpy as np
@@ -31,9 +31,6 @@ from tatva.compound.field_types import FieldType, _FieldType
 
 if TYPE_CHECKING:
     from tatva.compound import Compound
-
-
-T_Compound = TypeVar("T_Compound", bound="Compound")
 
 
 def _is_traced_index(value: int | slice | Array) -> bool:
@@ -79,8 +76,8 @@ def _normalize_index(
     if not isinstance(arg, tuple):
         arg = (arg,)
     if len(arg) < len(shape):
-        arg = arg + (slice(None),) * (len(shape) - len(arg))  # ty:ignore[invalid-assignment]
-    return arg  # ty:ignore[invalid-return-type]
+        arg = arg + (slice(None),) * (len(shape) - len(arg))
+    return arg
 
 
 def _row_major_strides(shape: tuple[int, ...]) -> tuple[int, ...]:
@@ -341,10 +338,10 @@ class FieldStackedView(Field):
         )
 
     @overload
-    def __get__(self, instance: None, owner) -> Field: ...
+    def __get__(self, instance: None, owner) -> Self: ...
     @overload
     def __get__(self, instance: Compound, owner) -> Array: ...
-    def __get__(self, instance, owner) -> Field | Array:
+    def __get__(self, instance, owner):
         if instance is None:
             return self
         return self._view(instance.arr)

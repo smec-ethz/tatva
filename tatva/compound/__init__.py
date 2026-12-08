@@ -16,22 +16,10 @@
 
 from __future__ import annotations
 
-import logging
+from collections.abc import Callable, Generator, Sequence
 from dataclasses import replace
 from math import prod
-from typing import (
-    TYPE_CHECKING,
-    Any,
-    Callable,
-    ClassVar,
-    Generator,
-    Generic,
-    Literal,
-    Self,
-    Sequence,
-    TypeVar,
-    overload,
-)
+from typing import TYPE_CHECKING, Any, ClassVar, Self
 
 import jax.numpy as jnp
 from jax import Array
@@ -50,16 +38,11 @@ from tatva.compound.mpi import GlobalView
 
 if TYPE_CHECKING:
     from mpi4py import MPI
-    from scipy.sparse import csr_matrix
 
     from tatva.compound.mpi import _FieldGlobalInfo, _LocalLayout
     from tatva.mesh import Mesh, PartitionInfo
 
 __all__ = ["Compound", "field", "stack_fields"]
-
-log = logging.getLogger(__name__)
-
-T_Compound = TypeVar("T_Compound", bound="Compound")
 
 
 class CompoundError(ValueError):
@@ -300,7 +283,7 @@ class Compound:
         return self.arr
 
 
-class _CompoundAtHelper(Generic[T_Compound]):
+class _CompoundAtHelper[T_Compound: Compound]:
     def __init__(self, state: T_Compound, field_obj: Field):
         self.state = state
         self.field_obj = field_obj
@@ -409,7 +392,7 @@ def _create_standard_descriptors(
     return descriptors, current_offset - offset
 
 
-def _apply_stack_fields(
+def _apply_stack_fields[T_Compound: Compound](
     cls: type[T_Compound], stack_names: tuple[str, ...], axis: int = -1
 ) -> type[T_Compound]:
     """Reorder and stack specified fields in a Compound class. Modifies class in place."""
@@ -455,7 +438,7 @@ def _apply_stack_fields(
     return cls
 
 
-def stack_fields(
+def stack_fields[T_Compound: Compound](
     *fields: str, axis: int = -1
 ) -> Callable[[type[T_Compound]], type[T_Compound]]:
     """Class decorator to stack compatible fields into a shared contiguous layout."""

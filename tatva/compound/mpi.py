@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import logging
 from math import prod
-from typing import TYPE_CHECKING, Generic, NamedTuple, TypeVar, cast, overload
+from typing import TYPE_CHECKING, NamedTuple, cast, overload
 
 import jax.numpy as jnp
 import numpy as np
@@ -52,23 +52,22 @@ class _FieldGlobalInfo(NamedTuple):
     global_subset: NDArray[np.int32] | None = None
 
 
-T_Compound = TypeVar("T_Compound", bound="Compound")
-
-
 class GlobalView:
     """Descriptor for the `._g` attribute on Compound instances and classes, providing
     access to global fields and indices."""
 
     @overload
-    def __get__(
+    def __get__[T_Compound: "Compound"](
         self, instance: None, owner: type[T_Compound]
     ) -> GlobalIndicesView[T_Compound]: ...
+
     @overload
-    def __get__(
+    def __get__[T_Compound: "Compound"](
         self, instance: T_Compound, owner: type[T_Compound]
     ) -> GlobalDataView[T_Compound]: ...
-    def __get__(
-        self, instance: None | T_Compound, owner: type[T_Compound]
+
+    def __get__[T_Compound: "Compound"](
+        self, instance: T_Compound | None, owner: type[T_Compound]
     ) -> GlobalIndicesView[T_Compound] | GlobalDataView[T_Compound]:
         if owner._layout is None:
             raise ValueError(
@@ -82,7 +81,7 @@ class GlobalView:
         return GlobalDataView(instance)
 
 
-class GlobalIndicesView(Generic[T_Compound]):
+class GlobalIndicesView[T_Compound: "Compound"]:
     """Provides global indexing accessors for fields."""
 
     def __init__(self, compound: type[T_Compound]):
@@ -202,7 +201,7 @@ class _GlobalFieldIndices:
         return index.reshape(-1)
 
 
-class GlobalDataView(Generic[T_Compound]):
+class GlobalDataView[T_Compound: "Compound"]:
     """A handle to access global fields and natural DOF indices.
 
     If accessed from a Compound instance, it can gather and return the full global
@@ -429,7 +428,7 @@ def _layout_from_compound(
 
         if isinstance(field_type_obj, field_types.Local):
             # Local: assign natural indices using an exclusive scan for contiguous allocation
-            rank_offset = comm.exscan(f_size_local, op=MPI.SUM)  # ty:ignore[unresolved-attribute]
+            rank_offset = comm.exscan(f_size_local, op=MPI.SUM)  # ty: ignore[missing-attribute]
             if _rank == 0:
                 rank_offset = 0
 

@@ -23,7 +23,6 @@ from typing import (
     Any,
     Concatenate,
     Literal,
-    ParamSpec,
     Self,
     overload,
 )
@@ -48,8 +47,6 @@ if TYPE_CHECKING:
     from tatva.mpi import _LocalLayout
 
 __all__ = ["Lifter"]
-
-P = ParamSpec("P")
 
 
 @register_pytree_node_class
@@ -370,7 +367,7 @@ class Lifter:
         extra_ghosts = []
         for cond in self.constraints:
             if hasattr(cond, "_extra_ghost_dofs"):
-                extra_ghosts.append(cond._extra_ghost_dofs)
+                extra_ghosts.append(np.asarray(cond._extra_ghost_dofs))
 
         if extra_ghosts:
             # unique extra ghosts for this rank
@@ -441,7 +438,7 @@ class Lifter:
 
 
 @overload
-def lifted(
+def lifted[**P](
     *,
     argnums: tuple[int, ...] | int = 0,
     output: Literal["primal", "dual"] | None = None,
@@ -449,7 +446,7 @@ def lifted(
 
 
 @overload
-def lifted(
+def lifted[**P](
     fn: Callable[P, Array],
     *,
     argnums: tuple[int, ...] | int = 0,
@@ -457,7 +454,7 @@ def lifted(
 ) -> Callable[Concatenate[Lifter, P], Array]: ...
 
 
-def lifted(
+def lifted[**P](
     fn: Callable[P, Array] | None = None,
     *,
     argnums: tuple[int, ...] | int = 0,
@@ -506,7 +503,7 @@ def lifted(
 
             lifted_args[i] = lifter.lift_from_zeros(arg)
 
-        out = fn(*lifted_args, **kwargs)
+        out = fn(*lifted_args, **kwargs)  # ty: ignore[invalid-argument-type]
 
         if output:
             if not isinstance(out, Array):

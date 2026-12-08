@@ -16,7 +16,7 @@
 # along with tatva.  If not, see <https://www.gnu.org/licenses/>.
 
 from .base import Element as Element
-from .base import (  # noqa: F401
+from .base import (
     Hexahedron8,
     Line2,
     Line3,
@@ -26,3 +26,15 @@ from .base import (  # noqa: F401
     Tri3,
     Tri6,
 )
+
+__all__ = [
+    "Element",
+    "Hexahedron8",
+    "Line2",
+    "Line3",
+    "Quad4",
+    "Quad8",
+    "Tetrahedron4",
+    "Tri3",
+    "Tri6",
+]

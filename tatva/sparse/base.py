@@ -17,9 +17,10 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from functools import partial
-from typing import Callable, Concatenate, ParamSpec, Self
+from typing import Concatenate, Self
 
 import jax
 import jax.experimental.sparse as jsp
@@ -30,8 +31,6 @@ from jax import Array
 from jax.tree_util import register_dataclass
 from numpy.typing import NDArray
 from tatva_coloring import distance2_colors
-
-P = ParamSpec("P")
 
 
 @register_dataclass
@@ -50,7 +49,7 @@ class ColoredMatrix:
     indices: Array = field(repr=False)
     """Column indices for the original sparsity pattern (CSR format)"""
 
-    shape: tuple[int, int] = field(metadata=dict(static=True))
+    shape: tuple[int, int] = field(metadata={"static": True})
     """Shape of the sparse matrix"""
 
     colors: Array = field(repr=False)
@@ -136,7 +135,7 @@ def compute_rows_cols(colored_matrix: ColoredMatrix) -> tuple[Array, Array]:
     return rows, col_colors
 
 
-def jacfwd(
+def jacfwd[**P](
     fn: Callable[Concatenate[Array, P], Array],
     colored_matrix: ColoredMatrix,
     *,
@@ -176,7 +175,7 @@ def jacfwd(
     return _wrapped_jacfwd
 
 
-def linearized_jacfwd(
+def linearized_jacfwd[**P](
     fn: Callable[Concatenate[Array, P], Array],
     colored_matrix: ColoredMatrix,
     *,
@@ -228,7 +227,7 @@ def linearized_jacfwd(
 
 
 @partial(jax.jit, static_argnames=["fn", "n_colors", "color_batch_size"])
-def colored_jacobian_batch(
+def colored_jacobian_batch[**P](
     fn: Callable[Concatenate[Array, P], Array],
     x: Array,
     colors: Array,
