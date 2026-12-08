@@ -1,0 +1,30 @@
+cff-version: 1.2.0
+title: tatva
+message: "If you use tatva in your research, please cite the following paper."
+type: software
+authors:
+  - family-names: Pundir
+    given-names: Mohit
+    affiliation: ETH Zurich
+  - family-names: Lorez
+    given-names: Flavio
+    affiliation: ETH Zurich
+repository-code: "https://github.com/smec-ethz/tatva"
+url: "https://smec-ethz.github.io/tatva-docs/"
+license: LGPL-3.0-or-later
+preferred-citation:
+  type: article
+  title: "A versatile FEM framework with native GPU scalability via globally-applied AD"
+  authors:
+    - family-names: Pundir
+      given-names: Mohit
+    - family-names: Lorez
+      given-names: Flavio
+    - family-names: Kammer
+      given-names: David S.
+  journal: "Computer Methods in Applied Mechanics and Engineering"
+  volume: 460
+  start: 119118
+  year: 2026
+  doi: "10.1016/j.cma.2026.119118"
+  url: "https://doi.org/10.1016/j.cma.2026.119118"

@@ -4,7 +4,7 @@
 
 <h3 align="center">Tatva (तत्त्व) : Lego-like building blocks for differentiable FEM</h3>
 
-`tatva` (is a Sanskrit word which means principle or elements of reality). True to its name, `tatva` provide fundamental Lego-like building blocks (elements) which can be used to construct complex finite element method (FEM) simulations. `tatva` is purely written in Python library for FEM simulations and is built on top of JAX ecosystem, making it easy to use FEM in a differentiable way.
+`tatva` is a Sanskrit word meaning principle or elements of reality. True to its name, `tatva` provides fundamental Lego-like building blocks (elements) which can be used to construct complex finite element method (FEM) simulations. `tatva` is a pure-Python library for FEM simulations built on top of the JAX ecosystem, making it easy to use FEM in a differentiable way.
 
 </div>
 
@@ -12,8 +12,9 @@
 
 [![Documentation](https://github.com/smec-ethz/tatva-docs/actions/workflows/pages/pages-build-deployment/badge.svg)](https://github.com/smec-ethz/tatva-docs/actions/workflows/pages/pages-build-deployment)
 [![Tests](https://github.com/smec-ethz/tatva/actions/workflows/run_tests.yml/badge.svg)](https://github.com/smec-ethz/tatva/actions/workflows/run_tests.yml)
-![PyPI](https://img.shields.io/pypi/v/tatva)
-[![Ask DeepWiki](https://deepwiki.com/badge.svg)](https://deepwiki.com/smec-ethz/tatva)
+[![PyPI](https://img.shields.io/pypi/v/tatva)](https://pypi.org/project/tatva/)
+[![Paper](https://img.shields.io/badge/Paper-10.1016%2Fj.cma.2026.119118-blue)](https://doi.org/10.1016/j.cma.2026.119118)
+[![Ask DeepWiki](https://img.shields.io/badge/Ask-DeepWiki-blue)](https://deepwiki.com/smec-ethz/tatva)
 
 </div>
 
@@ -22,30 +23,42 @@
 
 [**Documentation**](https://smec-ethz.github.io/tatva-docs/)
 | [**Usage & Examples**](https://smec-ethz.github.io/tatva-docs/examples/linear_elasticity/)
+| [**Paper**](https://doi.org/10.1016/j.cma.2026.119118)
 | [**Contributing**](CONTRIBUTING.md)
 
 </div>
 
 
-## License
-
-`tatva` is distributed under the GNU Lesser General Public License v3.0 or later. See `COPYING` and `COPYING.LESSER` for the complete terms. © 2025 ETH Zurich (SMEC).
-
 ## Features
 
 - Energy-based formulation of FEM operators with automatic differentiation via JAX.
 - Capability to handle coupled-PDE systems with multi-field variables, KKT conditions, and constraints. 
-- Element library covering line, surface, and volume primitives (Line2, Tri3, Quad4, Tet4, Hex8) with consistent JAX-compatible APIs.
+- Sparse differentiation and matrix-free operators for large-scale problems.
+- Element library covering line, surface, and volume primitives (`Line2`, `Line3`, `Tri3`, `Tri6`, `Quad4`, `Quad8`, `Tetrahedron4`, `Hexahedron8`) with consistent JAX-compatible APIs.
 - Mesh and Operator abstractions that map, integrate, differentiate, and interpolate fields on arbitrary meshes.
 - Automatic handling of stacked multi-field variables through the `tatva.compound` utilities while preserving sparsity patterns.
-- MPI parallelism support.
+- MPI parallelism support via `mpi4jax` for distributed computing on large-scale problems.
 
 ## Installation
 
-Install the current release from PyPI:
+`tatva` requires Python >= 3.12. Install the current release from PyPI:
 
 ```bash
 pip install tatva
+```
+
+For GPU acceleration on NVIDIA GPUs (CUDA 13), install the CUDA-enabled JAX wheels:
+
+```bash
+pip install "jax[cuda13]"
+```
+
+(See the [JAX installation guide](https://docs.jax.dev/en/latest/installation.html) for other CUDA versions or accelerators.)
+
+For MPI parallelism support, install with the `mpi` extra:
+
+```bash
+pip install "tatva[mpi]"
 ```
 
 For development work, clone the repository and install it in editable mode (use your preferred virtual environment tool such as `uv` or `venv`):
@@ -58,13 +71,17 @@ pip install -e .
 
 ## Documentation
 
-Available at [**smec-ethz.github.io/tatva-docs**](https://smec-ethz.github.io/tatva-docs/). The documentation includes API references, tutorials, and examples to help you get started with `tatva`.
+Available at [**tatva-docs**](https://smec-ethz.github.io/tatva-docs/). The documentation includes API references, tutorials, and examples to help you get started with `tatva`.
 
 ## Usage
 
 Create a mesh, pick an element type, and let `Operator` perform the heavy lifting with JAX arrays:
 
 ```python
+import jax
+
+jax.config.update("jax_enable_x64", True)
+
 import jax.numpy as jnp
 from tatva.element import Tri3
 from tatva.mesh import Mesh
@@ -85,17 +102,33 @@ total = op.integrate(nodal_values)
 gradients = op.grad(nodal_values)
 ```
 
-Examples for various applications will be added very soon. They showcase patterns such as
-mapping custom kernels, working with compound fields, and sparse assembly helpers.
+For more examples, please check the [examples](https://smec-ethz.github.io/tatva-docs/examples/linear_elasticity/) section in the documentation.
 
 ## Dense vs Sparse vs Matrix-free
 
-A unique aspect of `tatva` is that it can handle construct dense matrices, sparse matrices, and matrix-free operators. `tatva` uses matrix-coloring algorithm and sparse differentiation to construct a sparse matrix. We use our own coloring library ![tatva-coloring](https://github.com/smec-ethz/tatva-coloring) to color a matrix based on sparsity pattern, one can use other coloring libraries such as ![pysparsematrixcolorings](https://github.com/gdalle/pysparsematrixcolorings) for more advanced coloring algorithms. This significantly reduces the memory consumption. For large problems, we can also use matrix-free operators which do not require storing the matrix in memory. Since we have a energy functional, we can make use of `jax.jvp` ti compute the matrix-vector product without explicitly forming the matrix. This is particularly useful for large problems where storing the matrix is not feasible.
+A unique aspect of `tatva` is that it can construct dense matrices, sparse matrices, and matrix-free operators. `tatva` uses matrix-coloring algorithm and sparse differentiation to construct a sparse matrix. We use our own coloring library [tatva-coloring](https://github.com/smec-ethz/tatva-coloring) to color a matrix based on sparsity pattern, one can use other coloring libraries such as [pysparsematrixcolorings](https://github.com/gdalle/pysparsematrixcolorings) for more advanced coloring algorithms. This significantly reduces the memory consumption. For large problems, we can also use matrix-free operators which do not require storing the matrix in memory. Since we have an energy functional, we can make use of `jax.jvp` to compute the matrix-vector product without explicitly forming the matrix. This is particularly useful for large problems where storing the matrix is not feasible.
 
 
 ## Paper
 
-To know more about `tatva` and how it works please check: ([arXiv link](https://arxiv.org/abs/2602.12365v1))
+To know more about `tatva` and how it works, please check our paper published in *Computer Methods in Applied Mechanics and Engineering* ([CMAME](https://doi.org/10.1016/j.cma.2026.119118)).
+
+## Citation
+
+If you use `tatva` in your research, please cite the following paper:
+
+```bibtex
+@article{pundir2026versatile,
+  title = {A versatile {FEM} framework with native {GPU} scalability via globally-applied {AD}},
+  author = {Pundir, Mohit and Lorez, Flavio and Kammer, David S.},
+  journal = {Computer Methods in Applied Mechanics and Engineering},
+  volume = {460},
+  pages = {119118},
+  year = {2026},
+  doi = {10.1016/j.cma.2026.119118},
+  url = {https://doi.org/10.1016/j.cma.2026.119118}
+}
+```
 
 
 ## 👉 How to contribute
@@ -113,3 +146,7 @@ Follow this exact workflow to contribute:
 7. **Open a Pull Request:** Submit your PR and link it to the approved Issue.
 
 Don't forget to give the project a star. Thank you!
+
+## License
+
+`tatva` is distributed under the GNU Lesser General Public License v3.0 or later. See `COPYING` and `COPYING.LESSER` for the complete terms. © 2025 ETH Zurich (SMEC).
