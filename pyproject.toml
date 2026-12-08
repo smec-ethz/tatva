@@ -12,13 +12,13 @@ license-files = [
     "COPYING.LESSER",
 ]
 readme = { file = "README.md", content-type = "text/markdown" }
-requires-python = ">=3.11"
+requires-python = ">=3.12"
 classifiers = [
     "Programming Language :: Python :: 3",
     "Operating System :: OS Independent",
 ]
 dependencies = [
-    "jax>=0.4.1",
+    "jax>=0.11.0",
     "numpy",
     "jax-autovmap>=0.3.0",
     "tatva-coloring>=0.0.2"
@@ -30,6 +30,8 @@ plotting = [
 ]
 dev = [
     "pytest>=8.4.2",
+    "ruff>=0.17.6",
+    "ty>=1.2.0",
 ]
 mpi = [
     "mpi4py",
@@ -42,3 +44,9 @@ build-backend = "hatchling.build"
 
 [project.urls]
 repository = "https://github.com/smec-ethz/tatva"
+
+[tool.ruff]
+line-length = 88
+
+[tool.ty.src]
+include = ["tatva"]
