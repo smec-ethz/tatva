@@ -3,7 +3,7 @@ from __future__ import annotations
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from enum import Enum, auto
-from typing import Protocol, cast
+from typing import TYPE_CHECKING, Protocol, cast
 
 from jax.extend.core import ClosedJaxpr, Jaxpr
 
@@ -89,8 +89,13 @@ class CondSpec:
 
 
 class RepeatedSpec:
-    length: int
-    reverse: bool
+    if TYPE_CHECKING:
+        # The frozen subclasses supply these properties as dataclass fields.
+        @property
+        def length(self) -> int: ...
+
+        @property
+        def reverse(self) -> bool: ...
 
     def execution_range(self) -> range:
         if self.reverse:
@@ -171,13 +176,19 @@ class CustomJvpBinding:
             raise ValueError("a JVP binding needs exactly one input or primal output")
         if self.tangent and self.primal_output_index is not None:
             raise ValueError("a primal output binding cannot be a tangent")
-        index = (
-            self.outer_input_index
-            if self.outer_input_index is not None
-            else self.primal_output_index
-        )
-        if index < 0:
+        if any(
+            index < 0
+            for index in (self.outer_input_index, self.primal_output_index)
+            if index is not None
+        ):
             raise ValueError("a JVP binding index must be nonnegative")
+
+    @property
+    def operand_index(self) -> int:
+        index = self.outer_input_index
+        if index is None:
+            raise ValueError("a primal output binding has no outer operand")
+        return index
 
 
 @dataclass(frozen=True)

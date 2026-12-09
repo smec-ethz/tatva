@@ -2,6 +2,7 @@ import warnings
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from enum import Enum, auto
+from itertools import count
 from typing import Any, Self
 
 import numpy as np
@@ -1391,25 +1392,22 @@ def eval_dot_general(inputs, params):
     rhs_batch = tuple(rhs_batch)
 
     lhs_labels = list(range(lhs.ndim))
-    next_label = lhs.ndim
-
-    rhs_labels: list[int | None] = [None] * rhs.ndim
+    shared_labels: dict[int, int] = {}
 
     # Batch dimensions share labels.
     for lhs_axis, rhs_axis in zip(lhs_batch, rhs_batch, strict=True):
-        rhs_labels[rhs_axis] = lhs_labels[lhs_axis]
+        shared_labels[rhs_axis] = lhs_labels[lhs_axis]
 
     # Contracting dimensions share labels.
     for lhs_axis, rhs_axis in zip(lhs_contract, rhs_contract, strict=True):
-        rhs_labels[rhs_axis] = lhs_labels[lhs_axis]
+        shared_labels[rhs_axis] = lhs_labels[lhs_axis]
 
     # Everything else on RHS gets a fresh label.
-    for axis in range(rhs.ndim):
-        if rhs_labels[axis] is None:
-            rhs_labels[axis] = next_label
-            next_label += 1
-
-    rhs_labels_int = [int(x) for x in rhs_labels]
+    free_labels = count(lhs.ndim)
+    rhs_labels = [
+        shared_labels[axis] if axis in shared_labels else next(free_labels)
+        for axis in range(rhs.ndim)
+    ]
 
     lhs_free = [
         axis
@@ -1424,16 +1422,18 @@ def eval_dot_general(inputs, params):
     out_labels = (
         [lhs_labels[a] for a in lhs_batch]
         + [lhs_labels[a] for a in lhs_free]
-        + [rhs_labels_int[a] for a in rhs_free]
+        + [rhs_labels[a] for a in rhs_free]
     )
 
     preferred = params.get("preferred_element_type")
-    kwargs = {}
-    if preferred is not None:
-        kwargs["dtype"] = np.dtype(preferred)
-
     result = np.einsum(
-        lhs, lhs_labels, rhs, rhs_labels_int, out_labels, optimize=True, **kwargs
+        lhs,
+        lhs_labels,
+        rhs,
+        rhs_labels,
+        out_labels,
+        optimize=True,
+        dtype=np.dtype(preferred) if preferred is not None else None,
     )
 
     return (result,)

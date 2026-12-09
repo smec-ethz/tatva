@@ -102,7 +102,10 @@ class PetscSNESProblem:
 
         # PETSc's global numbering groups the owned entries
         # of each rank contiguously.
-        counts = self.comm.allgather(n_owned)  # ty: ignore[unresolved-attribute]
+        mpi_comm = (
+            self.comm.tompi4py() if isinstance(self.comm, PETSc.Comm) else self.comm
+        )
+        counts = mpi_comm.allgather(n_owned)
 
         offset = sum(counts[:rank])
         petsc_owned = np.arange(offset, offset + n_owned, dtype=PETSc.IntType)

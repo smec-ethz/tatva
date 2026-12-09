@@ -30,6 +30,7 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass
 from enum import StrEnum
+from importlib import import_module
 
 import numpy as np
 import scipy.sparse as sps
@@ -378,7 +379,7 @@ def mtkahypar_block_owners(
         )
 
     try:
-        import mtkahypar
+        mtkahypar = import_module("mtkahypar")
     except ImportError as exc:
         raise ImportError(
             "PartitionStrategy.MTKAHYPAR requires the optional 'mtkahypar' package. "

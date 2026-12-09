@@ -118,13 +118,12 @@ def build_batched_map_program(
 
     in_axes = (None,) * num_consts + (0,) * (len(body.invars) - num_consts)
     batched = jax.vmap(one_iteration, in_axes=in_axes, out_axes=0)
-    examples = tuple(
-        jax.ShapeDtypeStruct(
-            _shape_of(atom),
-            atom.aval.dtype,  # ty: ignore[unresolved-attribute]
-        )
-        for atom in outer_inputs
-    )
+    examples = []
+    for atom in outer_inputs:
+        aval = atom.aval
+        if not isinstance(aval, core.ShapedArray):
+            raise TypeError(f"expected an array map input, got {aval!r}")
+        examples.append(jax.ShapeDtypeStruct(aval.shape, aval.dtype))
 
     analysis_closed = jax.make_jaxpr(batched)(*examples)
     analysis_jaxpr = analysis_closed.jaxpr
