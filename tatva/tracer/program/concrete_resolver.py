@@ -1349,6 +1349,12 @@ def eval_stack(inputs, params):
     return (np.stack(tuple(np.asarray(x) for x in inputs), axis=axis),)
 
 
+@register(lax.unstack_p)
+def eval_unstack(inputs, params):
+    (x,) = inputs
+    return tuple(np.moveaxis(np.asarray(x), params["axis"], 0))
+
+
 @register(lax.squeeze_p)
 def eval_squeeze(inputs, params):
     (x,) = inputs
