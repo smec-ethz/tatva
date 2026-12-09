@@ -1,6 +1,10 @@
 import jax
 import numpy as np
+import pytest
 from jax import lax
+from jax.extend.core import Var
+
+jax.config.update("jax_enable_x64", True)
 
 from tatva.tracer.core import routes
 from tatva.tracer.core.registry import SEMANTICS
@@ -14,6 +18,7 @@ from tatva.tracer.core.route_fragments import (
     resolve_dynamic_slice_route_fragment,
     resolve_dynamic_update_slice_route_fragment,
     resolve_gather_route_fragment,
+    resolve_partial_gather_route_fragment,
     resolve_scatter_route_fragment,
     resolve_select_n_route_fragment,
 )
@@ -24,6 +29,7 @@ from tatva.tracer.core.routes import (
     resolve_scatter_route,
     resolve_select_n_route,
 )
+from tatva.tracer.core.semantics import PartialRouteContext
 from tatva.tracer.program.concrete_resolver import ConcreteEnv
 
 
@@ -70,6 +76,73 @@ def test_gather_route_fragment_matches_requested_full_route_rows():
     assert fragment.index_rows is not None
     assert full.index_rows is not None
     np.testing.assert_array_equal(fragment.index_rows, full.index_rows[requested])
+
+
+@pytest.mark.parametrize("mode", ["clip", "fill"])
+def test_partial_gather_exact_rows_match_batched_jax_gather(mode):
+    operand = np.arange(16, dtype=np.int32).reshape(2, 4, 2)
+    indices = np.array([[[-1], [1], [4]], [[0], [3], [9]]], dtype=np.int32)
+    dnums = lax.GatherDimensionNumbers(
+        offset_dims=(2,),
+        collapsed_slice_dims=(1,),
+        start_index_map=(1,),
+        operand_batching_dims=(0,),
+        start_indices_batching_dims=(0,),
+    )
+
+    def gather(x, i):
+        return lax.gather(x, i, dnums, (1, 1, 2), mode=mode, fill_value=-99)
+
+    eqn = jax.make_jaxpr(gather)(operand, indices).jaxpr.eqns[0]
+    index_var = eqn.invars[1]
+    assert isinstance(index_var, Var)
+    full = resolve_gather_route(eqn, {index_var: indices})
+    assert full is not None
+    assert full.index_rows is not None
+    expected = np.asarray(gather(operand, indices)).ravel()
+
+    for requested in (
+        np.array([11, 0, 3, 11, 8], dtype=np.int64),
+        np.empty(0, dtype=np.int64),
+    ):
+        fragment = resolve_partial_gather_route_fragment(
+            PartialRouteContext(eqn, RouteRequest(requested), lambda *_: indices)
+        )
+        assert isinstance(fragment, GatherRouteFragment)
+        np.testing.assert_array_equal(fragment.output_rows, requested)
+        np.testing.assert_array_equal(fragment.index_rows, full.index_rows[requested])
+        np.testing.assert_array_equal(fragment.source_rows, full.source_rows[requested])
+        rows = fragment.source_rows
+        values = np.where(rows < 0, -99, operand.ravel()[rows])
+        np.testing.assert_array_equal(values, expected[requested])
+
+
+def test_partial_gather_exact_scalar_result():
+    operand = np.arange(4, dtype=np.int32)
+    indices = np.array([2], dtype=np.int32)
+    dnums = lax.GatherDimensionNumbers(
+        offset_dims=(), collapsed_slice_dims=(0,), start_index_map=(0,)
+    )
+
+    def gather(x, i):
+        return lax.gather(x, i, dnums, (1,))
+
+    eqn = jax.make_jaxpr(gather)(operand, indices).jaxpr.eqns[0]
+    index_var = eqn.invars[1]
+    assert isinstance(index_var, Var)
+    full = resolve_gather_route(eqn, {index_var: indices})
+    assert full is not None
+    fragment = resolve_partial_gather_route_fragment(
+        PartialRouteContext(
+            eqn, RouteRequest(np.array([0], dtype=np.int64)), lambda *_: indices
+        )
+    )
+    assert isinstance(fragment, GatherRouteFragment)
+    np.testing.assert_array_equal(fragment.index_rows, full.index_rows)
+    np.testing.assert_array_equal(fragment.source_rows, full.source_rows)
+    np.testing.assert_array_equal(
+        operand[fragment.source_rows], [gather(operand, indices)]
+    )
 
 
 def test_registered_gather_fragment_scales_with_requested_rows(monkeypatch):
