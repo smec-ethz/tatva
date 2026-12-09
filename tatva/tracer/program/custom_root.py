@@ -5,14 +5,16 @@ from __future__ import annotations
 from functools import lru_cache
 
 import jax
-from jax._src import ad_util
-from jax._src.hijax import VmapOf
+from jax._src import ad_util, hijax
 from jax._src.lax.control_flow import solves
 from jax.extend.core import JaxprEqn
 
 from tatva.tracer.core.nested import CallKind, CustomJvpBinding
 from tatva.tracer.core.semantics import CallAnalysisSemantics, CallTarget
 from tatva.tracer.program.custom_jvp import CustomJvpParameters
+
+# JAX 0.12.1 batches CustomRoot and _RootLinearMap directly.
+_VMAP_OF = getattr(hijax, "VmapOf", None)
 
 
 class _IdentityKey:
@@ -45,7 +47,7 @@ def high_primitive_kind(eqn: JaxprEqn) -> str:
 
 
 def _unmapped_primitive(prim):
-    while isinstance(prim, VmapOf):
+    while _VMAP_OF is not None and isinstance(prim, _VMAP_OF):
         prim = prim.prim
     return prim
 
@@ -57,7 +59,7 @@ def _abstract_args(avals):
 
 
 def _jvp_at_solution(prim, primals, tangents, solution):
-    if isinstance(prim, VmapOf):
+    if _VMAP_OF is not None and isinstance(prim, _VMAP_OF):
         # A vmap needs actual array leaves. Restore float0 leaves to symbolic
         # zeros in the underlying root's JVP after entering the mapped scope.
         tangents = jax.tree.map(
