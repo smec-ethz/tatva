@@ -356,11 +356,12 @@ def demand_pad(
     return _multi_input_row_map_demand(ctx, _pad_row_map(ctx.eqn))
 
 
-def _split_row_map(
+def split_row_map(
     eqn: JaxprEqn,
 ) -> MultiOutputUnaryMap:
     axis = int(eqn.params["axis"])
-    sizes = tuple(int(x) for x in eqn.params["sizes"])
+    # Unstack takes one element per output and removes the split axis.
+    sizes = eqn.params.get("sizes", (1,) * len(eqn.outvars))
     source_shape = _shape_of(eqn.invars[0])
 
     index_tensor = np.arange(int(np.prod(source_shape)), dtype=np.int64).reshape(
@@ -373,6 +374,7 @@ def _split_row_map(
     offset = 0
 
     for outvar, size in zip(eqn.outvars, sizes):
+        size = int(size)
         rows = np.take(
             index_tensor, np.arange(offset, offset + size), axis=axis
         ).ravel()
@@ -389,11 +391,11 @@ def prepare_split(ctx: RuleContext) -> MultiOutputUnaryMap:
     if len(ctx.input_deps) != 1:
         raise ValueError("split expects one input")
 
-    return _split_row_map(ctx.eqn)
+    return split_row_map(ctx.eqn)
 
 
 def demand_split(ctx: DemandContext) -> tuple[Demand, ...]:
-    return _multi_output_unary_row_map_demand(ctx, _split_row_map(ctx.eqn))
+    return _multi_output_unary_row_map_demand(ctx, split_row_map(ctx.eqn))
 
 
 # --------------------------------

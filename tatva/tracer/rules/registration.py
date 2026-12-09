@@ -438,18 +438,17 @@ def _register_structural_rules(reg: PrimitiveRegistry) -> None:
             tagged_demand=tagged.pad,
         ),
     )
-    reg.register(
-        lax.split_p,
-        OperationSemantics(
-            DerivativeRule(
-                structural.prepare_split,
-                structural.multi_output_unary_routed_dependencies,
-                no_hessian,
-            ),
-            demand=structural.demand_split,
-            tagged_demand=tagged.split,
+    split = OperationSemantics(
+        DerivativeRule(
+            structural.prepare_split,
+            structural.multi_output_unary_routed_dependencies,
+            no_hessian,
         ),
+        demand=structural.demand_split,
+        tagged_demand=tagged.split,
     )
+    reg.register(lax.split_p, split)
+    reg.register(lax.unstack_p, replace(split, lowering=lowerings.lower_unstack))
 
 
 def _register_routing_rules(reg: PrimitiveRegistry) -> None:

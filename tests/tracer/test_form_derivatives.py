@@ -12,7 +12,7 @@ if not hasattr(lax, "stack_p"):
 from tatva.tracer.api import analyze as analyze_functional
 from tatva.tracer.program.analysis import analyze
 from tatva.tracer.program.concrete_resolver import ConcreteResolver
-from tatva.tracer.program.derivatives import trace_form_derivatives
+from tatva.tracer.program.derivatives import tangent_pattern, trace_form_derivatives
 from tatva.tracer.program.forms import (
     CoordinateBlock,
     CoordinateRole,
@@ -447,3 +447,24 @@ def test_annotated_state_may_follow_a_noncoordinate_input():
         assert local.sparsity.pattern.shape[0] == args[1].size
 
     np.testing.assert_allclose(sum(local_values), energy(scale, state))
+
+
+def test_unstack_routes_used_outputs_to_their_input_coordinates():
+    def energy(values):
+        first, _, last = lax.unstack(values.reshape(6, 3), axis=1)
+        return jnp.sum((first + 2 * last) ** 2)
+
+    values = jnp.arange(18, dtype=jnp.float32)
+    pattern = tangent_pattern(energy, (values,), {})
+    expected = jax.hessian(energy)(values) != 0
+    np.testing.assert_array_equal(pattern.toarray(), expected)
+
+    distribution = analyze_functional(energy, values).distribute(parts=2)
+    local_values = []
+    for rank in range(distribution.parts):
+        local = distribution.rank(rank)
+        args, kwargs = local.inputs(values)
+        assert args[0].size < values.size
+        local_values.append(jax.jit(local)(*args, **kwargs))
+
+    np.testing.assert_allclose(sum(local_values), energy(values))

@@ -245,9 +245,9 @@ def pad(ctx: TaggedDemandContext) -> tuple[Tagged, ...]:
 
 
 def split(ctx: TaggedDemandContext) -> tuple[Tagged, ...]:
-    from tatva.tracer.rules.structural import _split_row_map
+    from tatva.tracer.rules.structural import split_row_map
 
-    row_map = _split_row_map(ctx.eqn)
+    row_map = split_row_map(ctx.eqn)
     parts = []
     for index, demand in enumerate(ctx.output_demands):
         if demand is None:

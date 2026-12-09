@@ -17,7 +17,7 @@ from tatva.tracer.local.localize import (
     LocalSelectNRoute,
     localize_unary_source_rows,
 )
-from tatva.tracer.rules.structural import slice_row_map, tile_row_map
+from tatva.tracer.rules.structural import slice_row_map, split_row_map, tile_row_map
 
 if TYPE_CHECKING:
     from tatva.tracer.local.plan import LocalEqnPlan
@@ -344,6 +344,27 @@ def lower_slice(
 
     result = jnp.ravel(operand)[jnp.asarray(source_rows)]
     return (jnp.reshape(result, output_layout.local_shape),)
+
+
+def lower_unstack(ctx: LoweringContext) -> tuple[Any | None, ...]:
+    operand = jnp.ravel(_input(ctx, 0))
+    input_layout = ctx.plan.input_layouts[0]
+    if input_layout is None:
+        raise RuntimeError("live unstack has no operand layout")
+
+    row_map = split_row_map(ctx.plan.eqn)
+    outputs = []
+    for rows, layout in zip(row_map.source_rows, ctx.plan.output_layouts, strict=True):
+        if layout is None:
+            outputs.append(None)
+            continue
+        local_rows = localize_unary_source_rows(
+            rows, operand_layout=input_layout, output_layout=layout, allow_invalid=False
+        )
+        outputs.append(
+            jnp.reshape(operand[jnp.asarray(local_rows)], layout.local_shape)
+        )
+    return tuple(outputs)
 
 
 def lower_tile(
