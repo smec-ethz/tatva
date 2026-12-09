@@ -81,6 +81,11 @@ def _register_zero_deps_rules(reg: PrimitiveRegistry) -> None:
             lowering=lowerings.lower_empty,
         ),
     )
+    # Some JAX versions emit empty2 for empty allocations, which have no derivative dependencies.
+    empty2 = getattr(lax_internal, "empty2_p", None)
+    if empty2 is not None:
+        reg.register(empty2, EMPTY)
+
     reg.register(
         lax.iota_p,
         replace(
