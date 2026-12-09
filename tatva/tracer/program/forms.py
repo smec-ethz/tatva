@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import math
 import typing
+from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum, auto
@@ -385,6 +386,7 @@ class SymbolicLayout:
     @classmethod
     def from_form(cls, form: FormSpec, jaxpr: Jaxpr) -> SymbolicLayout:
         input_sizes = tuple(int(math.prod(_shape_of(var))) for var in jaxpr.invars)
+        blocks_per_input = Counter(spec.input_index for spec in form.coordinates)
         occupied: dict[int, set[int]] = {}
         blocks: list[SymbolicBlock] = []
         offset = 0
@@ -395,27 +397,35 @@ class SymbolicLayout:
                     f"coordinate block {spec.name!r} references input "
                     f"{spec.input_index}, but JAXPR has {len(jaxpr.invars)} inputs"
                 )
-            rows = spec.rows(input_sizes[spec.input_index])
-            used = occupied.setdefault(spec.input_index, set())
-            overlap = used.intersection(int(row) for row in rows)
-            if overlap:
-                sample = sorted(overlap)[:8]
-                raise ValueError(
-                    f"coordinate block {spec.name!r} overlaps another block on "
-                    f"input {spec.input_index} at rows {sample}; use one "
-                    "ROW_AND_COLUMN block when row/column coordinates are identical"
+            input_size = input_sizes[spec.input_index]
+            if blocks_per_input[spec.input_index] > 1:
+                rows = spec.rows(input_size)
+                selected = set(map(int, rows))
+                used = occupied.setdefault(spec.input_index, set())
+                overlap = used.intersection(selected)
+                if overlap:
+                    sample = sorted(overlap)[:8]
+                    raise ValueError(
+                        f"coordinate block {spec.name!r} overlaps another block on "
+                        f"input {spec.input_index} at rows {sample}; use one "
+                        "ROW_AND_COLUMN block when row/column coordinates are identical"
+                    )
+                used.update(selected)
+                size = rows.size
+            else:
+                size = (
+                    input_size if spec.selection is None else spec.rows(input_size).size
                 )
-            used.update(int(row) for row in rows)
 
             block = SymbolicBlock(
                 name=spec.name,
                 offset=offset,
-                size=rows.size,
+                size=size,
                 role=spec.role,
                 value_source=spec.value_source,
             )
             blocks.append(block)
-            offset += rows.size
+            offset += size
 
         return cls(tuple(blocks), offset)
 
@@ -470,32 +480,38 @@ class SymbolicLayout:
         form: FormSpec,
         jaxpr: Jaxpr,
     ) -> tuple[DependencySet, ...]:
-        """Create identity root seeds from form input bindings."""
-        matrices = [
-            sps.lil_matrix(
-                (int(math.prod(_shape_of(var))), self.size),
-                dtype=bool,
-            )
-            for var in jaxpr.invars
-        ]
+        """Map each selected input row to its symbolic coordinate."""
+        shapes = tuple(_shape_of(var) for var in jaxpr.invars)
+        sizes = tuple(math.prod(shape) for shape in shapes)
+        entries: dict[int, list[tuple[NDArray[np.int64], NDArray[np.int64]]]] = {}
 
         specs = {block.name: block for block in form.coordinates}
         for symbolic in self.blocks:
             spec = specs[symbolic.name]
-            input_size = matrices[spec.input_index].shape[0]
-            rows = spec.rows(input_size)
+            rows = spec.rows(sizes[spec.input_index])
             if rows.size != symbolic.size:
                 raise RuntimeError(
                     f"coordinate block {symbolic.name!r} changed size while seeding"
                 )
-            cols = symbolic.columns
             if rows.size:
-                matrices[spec.input_index][rows, cols] = True
+                entries.setdefault(spec.input_index, []).append(
+                    (rows, symbolic.columns)
+                )
 
-        return tuple(
-            DependencySet(matrix.tocsr(), _shape_of(var))
-            for matrix, var in zip(matrices, jaxpr.invars, strict=True)
-        )
+        seeds = []
+        for index, (shape, size) in enumerate(zip(shapes, sizes, strict=True)):
+            if index not in entries:
+                seeds.append(DependencySet.empty(shape, self.size))
+                continue
+            row_chunks, column_chunks = zip(*entries[index], strict=True)
+            rows = np.concatenate(row_chunks)
+            columns = np.concatenate(column_chunks)
+            matrix = sps.csr_matrix(
+                (np.ones(rows.size, dtype=bool), (rows, columns)),
+                shape=(size, self.size),
+            )
+            seeds.append(DependencySet(matrix, shape))
+        return tuple(seeds)
 
     def tangent_block(self, interactions: sps.spmatrix) -> sps.csr_matrix:
         matrix = sps.csr_matrix(interactions)
