@@ -388,39 +388,12 @@ def _concrete_array(value):
 
 
 def _gather_index_rows(
-    eqn: JaxprEqn, output_rows: NDArray[np.int64]
+    indices_shape: tuple[int, ...], batch_coords: NDArray[np.int64]
 ) -> NDArray[np.int64]:
-    output_shape = _shape_of(eqn.outvars[0])
-    indices_shape = _shape_of(eqn.invars[1])
-    offset_dims = {int(axis) for axis in eqn.params["dimension_numbers"].offset_dims}
-    output_batch_dims = tuple(
-        axis for axis in range(len(output_shape)) if axis not in offset_dims
-    )
-    if len(output_batch_dims) != len(indices_shape) - 1:
-        raise NotImplementedError("unsupported gather output/index batch geometry")
-
-    output_rows = np.asarray(output_rows, dtype=np.int64).ravel()
-    if output_shape:
-        coords = np.stack(np.unravel_index(output_rows, output_shape), axis=1)
-    else:
-        # Scalar gather output has exactly one flattened row and no output
-        # coordinates. Its index tensor therefore has no batch coordinates.
-        coords = np.empty((output_rows.size, 0), dtype=np.int64)
-
-    batch = (
-        coords[:, output_batch_dims]
-        if output_batch_dims
-        else np.empty((output_rows.size, 0), dtype=np.int64)
-    )
-    vector_size = indices_shape[-1]
-    components = np.tile(np.arange(vector_size, dtype=np.int64), output_rows.size)
-    flattened = [
-        np.repeat(batch[:, axis], vector_size) for axis in range(len(indices_shape) - 1)
-    ]
-    flattened.append(components)
-    return np.ravel_multi_index(tuple(flattened), indices_shape).reshape(
-        output_rows.size, vector_size
-    )
+    strides = _c_order_strides(indices_shape)
+    bases = batch_coords @ strides[:-1]
+    components = np.arange(indices_shape[-1], dtype=np.int64)
+    return bases[:, None] + components
 
 
 def gather_route_concrete_demands(
@@ -428,8 +401,10 @@ def gather_route_concrete_demands(
 ) -> tuple[Demand, ...]:
     rows = _output_rows(eqn, request)
     demands: list[Demand] = [None] * len(eqn.invars)
+    _, batch_coords, _, _ = _gather_output_geometry(eqn, rows)
+    indices_shape = _shape_of(eqn.invars[1])
     demands[1] = TensorDemand.from_rows_hull(
-        _shape_of(eqn.invars[1]), _gather_index_rows(eqn, rows).ravel()
+        indices_shape, _gather_index_rows(indices_shape, batch_coords).ravel()
     )
     return tuple(demands)
 
@@ -437,7 +412,9 @@ def gather_route_concrete_demands(
 def _read_requested_rows(value, rows: NDArray[np.int64]) -> NDArray[np.int64]:
     rows = np.asarray(rows, dtype=np.int64).ravel()
     if isinstance(value, ConcreteRegion):
-        return np.asarray(value.read_rows(rows), dtype=np.int64).ravel()
+        if not value.demand.is_full:
+            return np.asarray(value.read_rows(rows), dtype=np.int64).ravel()
+        value = value.values
     return np.asarray(value).ravel()[rows].astype(np.int64, copy=False)
 
 
@@ -534,7 +511,7 @@ def resolve_partial_gather_route_fragment(ctx) -> RouteFragment | None:
     output_coords, batch_coords, _output_batch_dims, offset_dims = (
         _gather_output_geometry(eqn, output_rows)
     )
-    index_rows = _gather_index_rows(eqn, output_rows)
+    index_rows = _gather_index_rows(indices_shape, batch_coords)
     n_output = output_rows.size
     n_components = len(start_index_map)
 
@@ -574,6 +551,41 @@ def resolve_partial_gather_route_fragment(ctx) -> RouteFragment | None:
     if mode_name not in {"CLIP", "PROMISE_IN_BOUNDS", "FILL_OR_DROP"}:
         raise NotImplementedError(f"unsupported gather mode {mode_name!r}")
 
+    if not dynamic_components:
+        valid_mask = np.ones(n_output, dtype=bool)
+        source_rows = np.zeros(n_output, dtype=np.int64)
+        components_by_axis = dict(zip(start_index_map, component_values, strict=True))
+        batch_by_axis = dict(
+            zip(operand_batching_dims, indices_batching_dims, strict=True)
+        )
+        window_by_axis = dict(zip(window_operand_dims, offset_dims, strict=True))
+        strides = _c_order_strides(operand_shape)
+
+        for axis, extent in enumerate(operand_shape):
+            start = components_by_axis.get(axis)
+            if axis in batch_by_axis:
+                start = batch_coords[:, batch_by_axis[axis]]
+            if start is None:
+                start = 0
+            upper = upper_starts[axis]
+            if mode_name in {"CLIP", "PROMISE_IN_BOUNDS"}:
+                start = np.clip(start, 0, upper)
+            elif axis in components_by_axis:
+                valid_mask &= (start >= 0) & (start <= upper)
+
+            coord = start
+            if axis in window_by_axis:
+                coord = coord + output_coords[:, window_by_axis[axis]]
+            valid_mask &= (coord >= 0) & (coord < extent)
+            source_rows += coord * strides[axis]
+
+        source_rows[~valid_mask] = -1
+        return GatherRouteFragment(
+            output_rows=output_rows,
+            source_rows=source_rows,
+            index_rows=index_rows,
+        )
+
     offsets = np.zeros((n_output, len(operand_shape)), dtype=np.int64)
     for output_axis, operand_axis in zip(offset_dims, window_operand_dims):
         offsets[:, operand_axis] = output_coords[:, output_axis]
@@ -587,38 +599,6 @@ def resolve_partial_gather_route_fragment(ctx) -> RouteFragment | None:
         operand_batching_dims, indices_batching_dims, strict=True
     ):
         fixed_starts[:, operand_axis] = batch_coords[:, index_axis]
-
-    if not dynamic_components:
-        valid_mask = np.ones(n_output, dtype=bool)
-        target_coords = np.empty((n_output, len(operand_shape)), dtype=np.int64)
-
-        for axis, extent in enumerate(operand_shape):
-            offset = offsets[:, axis]
-            start = fixed_starts[:, axis]
-            upper = upper_starts[axis]
-
-            if mode_name in {"CLIP", "PROMISE_IN_BOUNDS"}:
-                start = np.clip(start, 0, upper)
-            elif axis in start_index_map:
-                valid_mask &= (start >= 0) & (start <= upper)
-
-            coord = start + offset
-            valid_mask &= (coord >= 0) & (coord < extent)
-            target_coords[:, axis] = coord
-
-        source_rows = np.full(n_output, -1, dtype=np.int64)
-        if np.any(valid_mask):
-            if operand_shape:
-                strides = _c_order_strides(operand_shape)
-                source_rows[valid_mask] = target_coords[valid_mask] @ strides
-            else:
-                source_rows[valid_mask] = 0
-
-        return GatherRouteFragment(
-            output_rows=output_rows,
-            source_rows=source_rows,
-            index_rows=index_rows,
-        )
 
     dynamic_axes = frozenset(
         start_index_map[component] for component in dynamic_components
