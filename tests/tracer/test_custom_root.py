@@ -4,7 +4,6 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from jax._src.hijax import HiPrim
 from jax._src.lax.control_flow import solves
 from jax.extend.core import Primitive
 
@@ -400,6 +399,11 @@ def test_effectful_custom_root_is_rejected_contextually():
 
 
 def test_unknown_high_primitive_reports_wrapped_type():
+    try:
+        from jax._src.hijax import HiPrim
+    except ImportError:
+        pytest.skip("requires the HiPrim API")
+
     class Unknown(HiPrim):
         def __init__(self, aval):
             self.in_avals = (aval,)
