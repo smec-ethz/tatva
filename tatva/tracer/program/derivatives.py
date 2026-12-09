@@ -748,12 +748,12 @@ def _trace_custom_jvp(
     """
     eqn = eqn_plan.eqn
 
-    tangent_bindings = tuple(
-        binding for binding in spec.jvp_bindings if binding.tangent
+    tangent_indices = tuple(
+        binding.operand_index for binding in spec.jvp_bindings if binding.tangent
     )
     tangent_sizes = tuple(
-        int(np.prod(_shape_of(eqn.invars[binding.outer_input_index]), dtype=np.int64))
-        for binding in tangent_bindings
+        int(np.prod(_shape_of(eqn.invars[index]), dtype=np.int64))
+        for index in tangent_indices
     )
     n_tangent_symbols = sum(tangent_sizes)
     n_extended_symbols = n_symbols + n_tangent_symbols
@@ -762,9 +762,9 @@ def _trace_custom_jvp(
     # the corresponding outer primal scalar.  This sparse lifting relation is
     # also what lets the same custom-JVP machinery work inside energy, weak,
     # and mixed forms without knowing their row/column roles.
-    if tangent_bindings:
+    if tangent_indices:
         tangent_lift = sps.vstack(
-            [input_deps[binding.outer_input_index].csr for binding in tangent_bindings],
+            [input_deps[index].csr for index in tangent_indices],
             format="csr",
         ).astype(bool)
     else:
@@ -788,7 +788,7 @@ def _trace_custom_jvp(
         outer_dep = (
             DependencySet.empty(child_shape, n_symbols)
             if binding.primal_output_index is not None
-            else input_deps[binding.outer_input_index]
+            else input_deps[binding.operand_index]
         )
         if child_shape != outer_dep.shape:
             raise RuntimeError(

@@ -15,7 +15,7 @@ from typing import Any, cast
 import jax
 import jax.numpy as jnp
 import numpy as np
-from jax import lax
+from jax import core, lax
 from jax.extend.core import Literal, Var
 from numpy.typing import NDArray
 
@@ -163,7 +163,10 @@ def _frame_outputs(
             continue
 
         if isinstance(atom, Literal):
-            result.append(jnp.asarray(atom.val, dtype=atom.aval.dtype))
+            aval = atom.aval
+            if not isinstance(aval, core.ShapedArray):
+                raise TypeError(f"expected an array literal, got {aval!r}")
+            result.append(jnp.asarray(atom.val, dtype=aval.dtype))
             continue
 
         result.append(env[atom])
@@ -334,7 +337,7 @@ def _lower_custom_jvp(
                 values.append(primal_values[index])
                 layouts.append(context.invocation.primal.output_layouts[index])
                 continue
-            outer_index = binding.outer_input_index
+            outer_index = binding.operand_index
             position = live_position.get(outer_index)
             if position is None:
                 if context.invocation.jvp.input_layouts[child_index] is not None:
@@ -379,21 +382,22 @@ def _lower_custom_jvp(
         return primal_outputs, tangent_outputs
 
     outputs = local(*live_outer_values)
-    return tuple(
-        None
-        if target is None
-        else _project_local_value(
-            value,
-            source_layout=source,
-            target_layout=target,
+    projected = []
+    for value, source, target in zip(
+        outputs,
+        context.invocation.primal.output_layouts,
+        plan.output_layouts,
+        strict=True,
+    ):
+        if target is None:
+            projected.append(None)
+            continue
+        if source is None:
+            raise RuntimeError("live custom_jvp output has no primal layout")
+        projected.append(
+            _project_local_value(value, source_layout=source, target_layout=target)
         )
-        for value, source, target in zip(
-            outputs,
-            context.invocation.primal.output_layouts,
-            plan.output_layouts,
-            strict=True,
-        )
-    )
+    return tuple(projected)
 
 
 def _lower_cond(
@@ -1473,8 +1477,8 @@ def _same_nested_local_plan(
         if not isinstance(left, MapInvocation) or not isinstance(right, MapInvocation):
             return False
         return left.indices == right.indices and _same_local_jaxpr_plan(
-            left.body,  # ty: ignore[invalid-argument-type]
-            right.body,  # ty: ignore[invalid-argument-type]
+            left.body,
+            right.body,
         )
 
     left_children = left.children()

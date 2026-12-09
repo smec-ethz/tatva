@@ -297,7 +297,7 @@ def _materialize_custom_jvp(
         else (
             primal.output_values[binding.primal_output_index]
             if binding.primal_output_index is not None
-            else outer[binding.outer_input_index]
+            else outer[binding.operand_index]
         )
         for binding in spec.jvp_bindings
     )

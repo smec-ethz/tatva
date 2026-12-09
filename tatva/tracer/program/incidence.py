@@ -256,7 +256,7 @@ def _backprop_plan_custom_jvp(
                     index = binding.primal_output_index
                     updated[index] = merge_tagged(updated[index], demand)
                 else:
-                    index = binding.outer_input_index
+                    index = binding.operand_index
                     outer[index] = merge_tagged(outer[index], demand)
             if updated == demands:
                 break

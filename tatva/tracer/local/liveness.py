@@ -272,7 +272,7 @@ class _DemandPlanNestedHandler:
 
         for binding, demand in zip(spec.jvp_bindings, jvp.input_demands, strict=True):
             if binding.primal_output_index is None:
-                index = binding.outer_input_index
+                index = binding.operand_index
                 outer[index] = merge_demands(outer[index], demand)
 
         return tuple(outer), CustomJvpInvocation(self.eqn_plan.index, primal, jvp)
