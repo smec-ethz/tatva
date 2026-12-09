@@ -74,28 +74,44 @@ class DependencySet:
         return DependencySet(self.csr[mapped_indices], S_out)
 
 
+type _AxisSelection = slice | NDArray[np.int64]
+
+
 @dataclass
 class InteractionGraph:
-    """Accumulate structural nonlinear interactions between symbolic coordinates.
-
-    The graph is square over the complete symbolic coordinate system.  Energy,
-    weak, and mixed operators are views obtained by selecting the declared row
-    and column blocks from this single graph.
-    """
+    """Accumulate interactions over all symbols or a selected row/column block."""
 
     n_symbols: int
+    _projection: tuple[_AxisSelection, _AxisSelection] | None = None
 
     def __post_init__(self):
         if self.n_symbols < 0:
             raise ValueError("n_symbols must be nonnegative")
+        if self._projection is None:
+            self._shape = (self.n_symbols, self.n_symbols)
+        else:
+            row_axis, col_axis = self._projection
+            self._shape = (self._axis_size(row_axis), self._axis_size(col_axis))
+        self._index_dtype = (
+            np.int32 if max(self._shape) <= np.iinfo(np.int32).max else np.int64
+        )
         self._row_chunks: list[np.ndarray] = []
         self._col_chunks: list[np.ndarray] = []
+
+    def _axis_size(self, axis: _AxisSelection) -> int:
+        if isinstance(axis, slice):
+            return len(range(*axis.indices(self.n_symbols)))
+        return axis.size
 
     def add_cross(self, lhs_dep: DependencySet, rhs_dep: DependencySet) -> None:
         if lhs_dep.csr.nnz == 0 or rhs_dep.csr.nnz == 0:
             return
         self._validate_width(lhs_dep)
         self._validate_width(rhs_dep)
+        if self._projection is not None:
+            self._add_projected_product(lhs_dep.csr, rhs_dep.csr)
+            self._add_projected_product(rhs_dep.csr, lhs_dep.csr)
+            return
         pattern = (lhs_dep.csr.T @ rhs_dep.csr).tocsr()
         rows, cols = pattern.nonzero()
         self._add_coords(rows, cols)
@@ -105,6 +121,9 @@ class InteractionGraph:
         if dep.csr.nnz == 0:
             return
         self._validate_width(dep)
+        if self._projection is not None:
+            self._add_projected_product(dep.csr, dep.csr)
+            return
         pattern = (dep.csr.T @ dep.csr).tocsr()
         rows, cols = pattern.nonzero()
         self._add_coords(rows, cols)
@@ -127,6 +146,11 @@ class InteractionGraph:
             return
         self._validate_width(lhs)
         self._validate_width(rhs)
+        if self._projection is not None:
+            self._add_projected_product(lhs.csr, rhs.csr, (lhs_rows, rhs_rows))
+            if lhs is not rhs or not np.array_equal(lhs_rows, rhs_rows):
+                self._add_projected_product(rhs.csr, lhs.csr, (rhs_rows, lhs_rows))
+            return
         lhs_selected = lhs.csr[lhs_rows]
         rhs_selected = rhs.csr[rhs_rows]
         if lhs_selected.nnz == 0 or rhs_selected.nnz == 0:
@@ -135,6 +159,32 @@ class InteractionGraph:
         rows, cols = cross.nonzero()
         self._add_coords(rows, cols)
         self._add_coords(cols, rows)
+
+    def _add_projected_product(
+        self,
+        lhs: sps.csr_matrix,
+        rhs: sps.csr_matrix,
+        paired_rows: tuple[NDArray, NDArray] | None = None,
+    ) -> None:
+        assert self._projection is not None
+        if not all(self._shape) or not lhs.nnz or not rhs.nnz:
+            return
+        row_axis, col_axis = self._projection
+        lhs = lhs[:, row_axis]
+        if not lhs.nnz:
+            return
+        rhs = rhs[:, col_axis]
+        if not rhs.nnz:
+            return
+        if paired_rows is not None:
+            lhs_rows, rhs_rows = paired_rows
+            lhs = lhs[lhs_rows]
+            if not lhs.nnz:
+                return
+            rhs = rhs[rhs_rows]
+            if not rhs.nnz:
+                return
+        self._add_coords(*(lhs.T @ rhs).nonzero())
 
     def add_pattern(
         self,
@@ -148,6 +198,13 @@ class InteractionGraph:
                 f"interaction pattern shape {matrix.shape} does not match "
                 f"({self.n_symbols}, {self.n_symbols})"
             )
+        if self._projection is not None:
+            row_axis, col_axis = self._projection
+            self._add_coords(*matrix[row_axis][:, col_axis].nonzero())
+            if symmetric:
+                cols, rows = matrix[col_axis][:, row_axis].nonzero()
+                self._add_coords(rows, cols)
+            return
         rows, cols = matrix.nonzero()
         self._add_coords(rows, cols)
         if symmetric:
@@ -163,18 +220,18 @@ class InteractionGraph:
     def _add_coords(self, rows: NDArray, cols: NDArray) -> None:
         if rows.size == 0:
             return
-        self._row_chunks.append(np.asarray(rows, dtype=np.int64))
-        self._col_chunks.append(np.asarray(cols, dtype=np.int64))
+        self._row_chunks.append(np.asarray(rows, dtype=self._index_dtype))
+        self._col_chunks.append(np.asarray(cols, dtype=self._index_dtype))
 
     def finalize(self) -> sps.csr_matrix:
         if not self._row_chunks:
-            return sps.csr_matrix((self.n_symbols, self.n_symbols), dtype=np.int8)
+            return sps.csr_matrix(self._shape, dtype=np.int8)
         rows = np.concatenate(self._row_chunks)
         cols = np.concatenate(self._col_chunks)
         data = np.ones(rows.shape[0], dtype=np.int8)
         pattern = sps.csr_matrix(
             (data, (rows, cols)),
-            shape=(self.n_symbols, self.n_symbols),
+            shape=self._shape,
         )
         pattern.sum_duplicates()
         pattern.data[:] = 1

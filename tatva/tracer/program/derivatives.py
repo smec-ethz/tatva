@@ -36,9 +36,10 @@ inputs or for coordinate blocks declared by a `FormSpec`. Other inputs start
 with empty derivative dependencies. A nested invocation receives its input
 dependencies from its parent.
 
-Scalar form traces collect second-order interactions in a shared symbolic
-coordinate system, then extract the declared row-by-column block. Residual
-traces read their output dependencies directly.
+Scalar form traces collect second-order interactions using shared symbolic
+dependencies. Tangent assembly projects interactions onto the declared axes,
+while diagnostic traces retain the full graph. Residual traces read their
+output dependencies directly.
 
 Key invariants:
 
@@ -276,7 +277,21 @@ def tangent_pattern(
     plan, resolver, frame = _prepare_derivative_trace(
         captured, form.coordinate_input_indices
     )
-    return trace_form_derivatives(plan, frame, resolver, form).tangent
+    layout = SymbolicLayout.from_form(form, plan.jaxpr)
+    axes = layout._tangent_axes()
+    full_axis = slice(0, layout.size)
+    row_axis, col_axis = axes
+    full = (
+        isinstance(row_axis, slice)
+        and row_axis == full_axis
+        and isinstance(col_axis, slice)
+        and col_axis == full_axis
+    )
+    acc = InteractionGraph(layout.size, None if full else (row_axis, col_axis))
+    _, pattern = _trace_interactions(
+        plan, frame, resolver, layout.seed_inputs(form, plan.jaxpr), acc
+    )
+    return pattern
 
 
 def trace_form_derivatives(
@@ -314,20 +329,30 @@ def trace_seeded_derivatives(
                 "root dependency seed width does not match symbolic layout"
             )
 
-    acc = InteractionGraph(symbolic_layout.size)
+    root, interactions = _trace_interactions(
+        plan, frame, resolver, input_deps, InteractionGraph(symbolic_layout.size)
+    )
+    return DerivativeTrace(
+        root=root, symbolic_layout=symbolic_layout, interactions=interactions
+    )
+
+
+def _trace_interactions(
+    plan: JaxprPlan,
+    frame: ConcreteFrame,
+    resolver: ConcreteResolver,
+    input_deps: tuple[DependencySet, ...],
+    acc: InteractionGraph,
+) -> tuple[JaxprDerivativeTrace, sps.csr_matrix]:
     root = _trace_jaxpr(
         plan=plan,
         frame=frame,
         resolver=resolver,
         input_deps=input_deps,
         acc=acc,
-        n_symbols=symbolic_layout.size,
+        n_symbols=acc.n_symbols,
     )
-    return DerivativeTrace(
-        root=root,
-        symbolic_layout=symbolic_layout,
-        interactions=acc.finalize(),
-    )
+    return root, acc.finalize()
 
 
 def _trace_jaxpr(
