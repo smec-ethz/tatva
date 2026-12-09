@@ -108,6 +108,24 @@ def virtual_work_to_residual[**P](
     def wrapper(*args: P.args, **kwargs: P.kwargs) -> Array:
         return dwork_dtest(test_arr, *args, **kwargs)
 
+    from inspect import Parameter, signature
+
+    # Set the signature of the wrapper to match that of the original function, excluding
+    # the first argument (the test array).
+    try:
+        work_signature = signature(fn)
+    except (TypeError, ValueError):
+        pass
+    else:
+        parameters = tuple(work_signature.parameters.values())
+        if parameters and parameters[0].kind in (
+            Parameter.POSITIONAL_ONLY,
+            Parameter.POSITIONAL_OR_KEYWORD,
+        ):
+            vars(wrapper)["__signature__"] = work_signature.replace(
+                parameters=parameters[1:]
+            )
+
     if jit:
         wrapper = jax.jit(wrapper)  # ty:ignore[invalid-assignment]
 
