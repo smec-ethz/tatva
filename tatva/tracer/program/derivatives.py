@@ -1,8 +1,9 @@
-"""Structural tangent-pattern tracing for scalar functionals.
+"""Structural Jacobian and tangent pattern tracing.
 
 ``tangent_pattern`` is the functional-level entry point. It captures the callable,
 infers or accepts its coordinate form, analyzes the resulting JAXPR, and returns a
-sparse row-coordinate by column-coordinate pattern.
+sparse row-coordinate by column-coordinate pattern. ``jacobian_pattern`` uses
+the same dependency propagation to trace residual outputs directly.
 
 The recursive engine propagates structural derivative dependencies through a
 ``JaxprPlan`` with respect to the declared coordinate blocks.
@@ -30,15 +31,14 @@ iteration-by-iteration recursion.
 Stateful scans are not eligible for this map optimization because their carry
 creates genuine cross-iteration dependency propagation.
 
-Root JAXPR inputs are seeded from a `FormSpec`: every declared coordinate
-block receives independent symbolic columns, while non-coordinate inputs start
-with empty derivative dependencies. Nested JAXPR inputs receive dependency sets
-supplied by their parent invocation.
+Root JAXPR inputs receive independent symbolic columns for selected residual
+inputs or for coordinate blocks declared by a `FormSpec`. Other inputs start
+with empty derivative dependencies. A nested invocation receives its input
+dependencies from its parent.
 
-The interaction graph is shared across the full recursive trace, so second-order
-interactions originating inside nested calls, maps, scans, or custom-JVP rules
-are recorded in one symbolic coordinate system. Operator sparsity is obtained by
-extracting the declared row-by-column block from this graph.
+Scalar form traces collect second-order interactions in a shared symbolic
+coordinate system, then extract the declared row-by-column block. Residual
+traces read their output dependencies directly.
 
 Key invariants:
 
@@ -55,14 +55,16 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
+from math import prod
 from typing import Any
 
+import jax
 import numpy as np
 import scipy.sparse as sps
 from jax.core import Atom
 from jax.extend.core import Literal, Var
 
-from tatva.tracer.capture import make_captured_jaxpr
+from tatva.tracer.capture import CapturedJaxpr, make_captured_jaxpr
 from tatva.tracer.core.nested import (
     AnyNestedInvocation,
     CallInvocation,
@@ -170,6 +172,79 @@ class DerivativeTrace:
         return self.tangent
 
 
+def _prepare_derivative_trace(
+    captured: CapturedJaxpr,
+    unavailable_inputs: tuple[int, ...],
+) -> tuple[JaxprPlan, ConcreteResolver, ConcreteFrame]:
+    require_registered_operations(captured.jaxpr, derivative_only=True)
+    plan = analyze(captured.jaxpr, derivative_only=True)
+    resolver, frame = ConcreteResolver.root(
+        captured.closed_jaxpr,
+        captured.flat_args,
+        plan,
+        unavailable_inputs=unavailable_inputs,
+    )
+    return plan, resolver, frame
+
+
+def jacobian_pattern(
+    residual: Callable[..., Any],
+    args: tuple[Any, ...],
+    kwargs: dict[str, Any],
+) -> sps.csr_matrix:
+    """Trace the conservative structural Jacobian of a residual as boolean CSR.
+
+    Columns follow the input coordinates declared by ``Trial`` and ``State``
+    annotations, or the first flattened input by default.
+    Rows follow the residual's output PyTree leaf order. Arrays are flattened
+    in row-major order. Selected input and output leaves must be inexact.
+    """
+    captured = make_captured_jaxpr(residual, *args, **kwargs)
+    form = infer_form_spec(residual, captured.call_abi, columns_only=True)
+    if form is None and captured.invars:
+        form = FormSpec.energy(input_index=0)
+
+    # Structural tracing can propagate integer and boolean dependencies.
+    # Require inexact dtypes so those dependencies stay out of the Jacobian.
+    selected = form.coordinate_input_indices if form is not None else ()
+    for label, leaves in (
+        ("selected input", (captured.invars[i] for i in selected)),
+        ("output", captured.outvars),
+    ):
+        for leaf in leaves:
+            dtype = getattr(leaf.aval, "dtype", None)
+            if dtype is None or not jax.dtypes.issubdtype(dtype, np.inexact):
+                raise TypeError(
+                    f"jacobian_pattern {label} leaves must have inexact dtype"
+                )
+
+    # No input leaves means no form and zero columns. If either axis is empty,
+    # return an empty Jacobian with the correct shape without tracing dependencies.
+    height = sum(prod(_shape_of(var)) for var in captured.outvars)
+    if form is None:
+        return sps.csr_matrix((height, 0), dtype=bool)
+    layout = SymbolicLayout.from_form(form, captured.jaxpr)
+    if not height or not layout.size:
+        return sps.csr_matrix((height, layout.size), dtype=bool)
+
+    plan, resolver, frame = _prepare_derivative_trace(
+        captured, form.coordinate_input_indices
+    )
+    trace = _trace_jaxpr(
+        plan=plan,
+        frame=frame,
+        resolver=resolver,
+        input_deps=layout.seed_inputs(form, captured.jaxpr),
+        acc=None,
+        n_symbols=layout.size,
+    )
+    pattern = sps.vstack(
+        [dep.csr for dep in trace.output_deps], format="csr", dtype=bool
+    )
+    pattern.eliminate_zeros()
+    return pattern
+
+
 def tangent_pattern(
     functional: Callable[..., Any],
     args: tuple[Any, ...],
@@ -198,13 +273,8 @@ def tangent_pattern(
     if form is None:
         form = FormSpec.energy(input_index=0)
 
-    require_registered_operations(captured.jaxpr, derivative_only=True)
-    plan = analyze(captured.jaxpr, derivative_only=True)
-    resolver, frame = ConcreteResolver.root(
-        captured.closed_jaxpr,
-        captured.flat_args,
-        plan,
-        unavailable_inputs=form.coordinate_input_indices,
+    plan, resolver, frame = _prepare_derivative_trace(
+        captured, form.coordinate_input_indices
     )
     return trace_form_derivatives(plan, frame, resolver, form).tangent
 
@@ -266,7 +336,7 @@ def _trace_jaxpr(
     frame: ConcreteFrame,
     resolver: ConcreteResolver,
     input_deps: tuple[DependencySet, ...],
-    acc: InteractionGraph,
+    acc: InteractionGraph | None,
     n_symbols: int,
 ) -> JaxprDerivativeTrace:
     jaxpr = plan.jaxpr
@@ -358,7 +428,7 @@ class _DerivativeNestedHandler:
     frame: ConcreteFrame
     resolver: ConcreteResolver
     input_deps: tuple[DependencySet, ...]
-    acc: InteractionGraph
+    acc: InteractionGraph | None
     n_symbols: int
 
     def call(
@@ -475,7 +545,8 @@ class _DerivativeNestedHandler:
                 batch_shape=batch_shape,
                 n_symbols=self.n_symbols,
             )
-            add_batch_self(self.acc, batch_dependencies)
+            if self.acc is not None:
+                add_batch_self(self.acc, batch_dependencies)
             result = tuple(
                 expand_batch_dependencies(batch_dependencies, shape)
                 for shape in output_shapes
@@ -506,7 +577,7 @@ def _trace_ordinary_eqn(
     frame: ConcreteFrame,
     resolver: ConcreteResolver,
     input_deps: tuple[DependencySet, ...],
-    acc: InteractionGraph,
+    acc: InteractionGraph | None,
     n_symbols: int,
 ) -> tuple[DependencySet, ...]:
     eqn = eqn_plan.eqn
@@ -535,7 +606,8 @@ def _trace_ordinary_eqn(
     )
 
     prepared = semantics.derivatives.prepare(ctx)
-    semantics.derivatives.interactions(ctx, prepared, acc)
+    if acc is not None:
+        semantics.derivatives.interactions(ctx, prepared, acc)
 
     return semantics.derivatives.dependencies(ctx, prepared)
 
@@ -599,22 +671,21 @@ def _augment_dependency_width(
     )
 
 
-def _independent_tangent_dependency(
+def _coordinate_seed(
     shape: tuple[int, ...],
     *,
-    parent_symbols: int,
-    tangent_symbols: int,
-    tangent_offset: int,
+    width: int,
+    offset: int,
 ) -> DependencySet:
-    size = int(np.prod(shape, dtype=np.int64))
+    size = prod(shape)
     rows = np.arange(size, dtype=np.int64)
-    cols = parent_symbols + tangent_offset + rows
+    cols = offset + rows
     csr = sps.csr_matrix(
         (
             np.ones(size, dtype=bool),
             (rows, cols),
         ),
-        shape=(size, parent_symbols + tangent_symbols),
+        shape=(size, width),
         dtype=bool,
     )
     return DependencySet(csr, shape)
@@ -662,7 +733,7 @@ def _trace_custom_jvp(
     frame: ConcreteFrame,
     resolver: ConcreteResolver,
     input_deps: tuple[DependencySet, ...],
-    acc: InteractionGraph,
+    acc: InteractionGraph | None,
     n_symbols: int,
 ) -> tuple[tuple[DependencySet, ...], AnyNestedInvocation[JaxprDerivativeTrace]]:
     """Use the staged custom-JVP program as the authoritative derivative rule.
@@ -706,7 +777,7 @@ def _trace_custom_jvp(
         )
 
     jvp_input_deps: list[DependencySet] = []
-    jvp_acc = InteractionGraph(n_extended_symbols)
+    jvp_acc = InteractionGraph(n_extended_symbols) if acc is not None else None
     primal_frame, jvp_frame = resolver.custom_jvp_frames(frame, eqn_plan)
     tangent_offset = 0
 
@@ -726,11 +797,10 @@ def _trace_custom_jvp(
             )
 
         if binding.tangent:
-            dep = _independent_tangent_dependency(
+            dep = _coordinate_seed(
                 child_shape,
-                parent_symbols=n_symbols,
-                tangent_symbols=n_tangent_symbols,
-                tangent_offset=tangent_offset,
+                width=n_extended_symbols,
+                offset=n_symbols + tangent_offset,
             )
             tangent_offset += int(np.prod(child_shape, dtype=np.int64))
         else:
@@ -751,7 +821,7 @@ def _trace_custom_jvp(
                 frame=primal_frame,
                 resolver=resolver,
                 input_deps=input_deps,
-                acc=InteractionGraph(n_symbols),  # diagnostics only
+                acc=InteractionGraph(n_symbols) if acc is not None else None,
                 n_symbols=n_symbols,
             )
 
@@ -797,7 +867,9 @@ def _trace_custom_jvp(
     # derivatives through the numerical solver. First discover these from the
     # tangent incidence with roots held fixed; then trace coefficient variation
     # with the solved values bound to those dependencies.
-    if any(b.primal_output_index is not None for b in spec.jvp_bindings):
+    if jvp_acc is not None and any(
+        b.primal_output_index is not None for b in spec.jvp_bindings
+    ):
         for index, binding in enumerate(spec.jvp_bindings):
             if binding.primal_output_index is not None:
                 jvp_input_deps[index] = _augment_dependency_width(
@@ -823,12 +895,12 @@ def _trace_custom_jvp(
     # output with parent coordinates: parent x tangent.  Parent x parent work
     # done while recomputing primal outputs in the callback is deliberately
     # ignored because custom_jvp overrides that derivative semantics.
-    jvp_interactions = jvp_acc.finalize()
-    cross = jvp_interactions[:n_symbols, n_symbols:]
-    outer_cross = (cross @ tangent_lift).astype(bool).tocsr()
-    outer_cross.eliminate_zeros()
-    if outer_cross.nnz:
-        acc.add_pattern(outer_cross, symmetric=True)
+    if jvp_acc is not None and acc is not None:
+        cross = jvp_acc.finalize()[:n_symbols, n_symbols:]
+        outer_cross = (cross @ tangent_lift).astype(bool).tocsr()
+        outer_cross.eliminate_zeros()
+        if outer_cross.nnz:
+            acc.add_pattern(outer_cross, symmetric=True)
 
     # Nested diagnostics exposed to callers must remain in the parent symbolic
     # coordinate system; the temporary tangent block is an implementation
@@ -870,7 +942,7 @@ def _trace_call(
     frame: ConcreteFrame,
     resolver: ConcreteResolver,
     input_deps: tuple[DependencySet, ...],
-    acc: InteractionGraph,
+    acc: InteractionGraph | None,
     n_symbols: int,
 ) -> tuple[
     tuple[DependencySet, ...],
@@ -901,7 +973,7 @@ def _trace_cond(
     frame: ConcreteFrame,
     resolver: ConcreteResolver,
     input_deps: tuple[DependencySet, ...],
-    acc: InteractionGraph,
+    acc: InteractionGraph | None,
     n_symbols: int,
 ) -> tuple[
     tuple[DependencySet, ...],
@@ -935,7 +1007,7 @@ def _trace_scan(
     frame: ConcreteFrame,
     resolver: ConcreteResolver,
     input_deps: tuple[DependencySet, ...],
-    acc: InteractionGraph,
+    acc: InteractionGraph | None,
     n_symbols: int,
 ) -> tuple[
     tuple[DependencySet, ...],
@@ -1019,7 +1091,7 @@ def _trace_map(
     frame: ConcreteFrame,
     resolver: ConcreteResolver,
     input_deps: tuple[DependencySet, ...],
-    acc: InteractionGraph,
+    acc: InteractionGraph | None,
     n_symbols: int,
 ) -> tuple[
     tuple[DependencySet, ...],

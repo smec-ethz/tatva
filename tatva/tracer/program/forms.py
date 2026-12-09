@@ -117,10 +117,17 @@ def extract_form_coordinates(hint: Any) -> list[FormCoordinate]:
     return coords
 
 
-def infer_form_spec(fn: Callable, call_abi: CallABI) -> FormSpec | None:
+def infer_form_spec(
+    fn: Callable, call_abi: CallABI, *, columns_only: bool = False
+) -> FormSpec | None:
+    """Infer form coordinates from annotations.
+
+    For residuals, keep only input column coordinates and use them as a shared
+    coordinate layout for seeding. The residual output supplies the actual rows.
+    """
     try:
         hints = typing.get_type_hints(fn, include_extras=True)
-    except Exception:  # ruff: ignore[blind-except]
+    except Exception:  # noqa: BLE001
         return None
 
     blocks: list[CoordinateBlock] = []
@@ -140,6 +147,8 @@ def infer_form_spec(fn: Callable, call_abi: CallABI) -> FormSpec | None:
             continue
 
         for metadata in coordinates:
+            if columns_only and not metadata.role.is_column:
+                continue
             for flat_idx in range(span.start, span.stop):
                 block_name = metadata.name or (
                     name
@@ -150,7 +159,11 @@ def infer_form_spec(fn: Callable, call_abi: CallABI) -> FormSpec | None:
                     CoordinateBlock(
                         name=block_name,
                         input_index=flat_idx,
-                        role=metadata.role,
+                        role=(
+                            CoordinateRole.ROW_AND_COLUMN
+                            if columns_only
+                            else metadata.role
+                        ),
                         value_source=metadata.value_source,
                         selection=metadata.selection,
                     )

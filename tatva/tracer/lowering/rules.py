@@ -296,7 +296,7 @@ def lower_scatter_set(
     if operand is None and updates is None:
         raise RuntimeError("localized scatter has no runtime data")
 
-    dtype = operand.dtype if operand is not None else updates.dtype  # ty: ignore[unresolved-attribute]
+    dtype = operand.dtype if operand is not None else updates.dtype  # ty: ignore[missing-union-attribute]
     output = jnp.zeros((int(prod(route.output_shape)),), dtype=dtype)
 
     # Preserve surviving old operand values.
