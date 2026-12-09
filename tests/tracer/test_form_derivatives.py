@@ -3,8 +3,12 @@ from __future__ import annotations
 import jax
 import jax.numpy as jnp
 import numpy as np
+import pytest
+import scipy.sparse as sps
 from jax import lax
 from jax.extend import core
+
+jax.config.update("jax_enable_x64", True)
 
 if not hasattr(lax, "stack_p"):
     lax.stack_p = core.Primitive("stack_compat")
@@ -12,6 +16,7 @@ if not hasattr(lax, "stack_p"):
 from tatva.tracer.api import analyze as analyze_functional
 from tatva.tracer.program.analysis import analyze
 from tatva.tracer.program.concrete_resolver import ConcreteResolver
+from tatva.tracer.program.dependencies import InteractionGraph
 from tatva.tracer.program.derivatives import tangent_pattern, trace_form_derivatives
 from tatva.tracer.program.forms import (
     CoordinateBlock,
@@ -35,6 +40,118 @@ def _binary(pattern):
     result = pattern.astype(bool).astype(np.int8).tocsr()
     result.eliminate_zeros()
     return result
+
+
+def _assert_csr_equal(actual, expected):
+    assert sps.isspmatrix_csr(actual)
+    assert actual.shape == expected.shape
+    assert actual.dtype == expected.dtype
+    np.testing.assert_array_equal(actual.indptr, expected.indptr)
+    np.testing.assert_array_equal(actual.indices, expected.indices)
+    np.testing.assert_array_equal(actual.data, expected.data)
+
+
+def _direct_tangent(fn, *args, form):
+    direct = tangent_pattern(fn, args, {}, form=form)
+    _assert_csr_equal(direct, _trace_form(fn, *args, form=form).tangent)
+    return direct
+
+
+def test_direct_energy_preserves_packed_selection_order():
+    def energy(x):
+        return jnp.sum((x[:-1] + x[1:]) ** 2)
+
+    form = FormSpec.energy(selection=(3, 0, 1))
+    _direct_tangent(energy, jnp.arange(5.0), form=form)
+
+
+def test_direct_virtual_work_keeps_nonsymmetric_paired_interactions():
+    def work(v, u):
+        return jnp.dot(u[1:], v[:-1])
+
+    form = FormSpec(
+        (
+            CoordinateBlock("u", 1, CoordinateRole.COLUMN),
+            CoordinateBlock("v", 0, CoordinateRole.ROW),
+        )
+    )
+    x = jnp.arange(4.0)
+    pattern = _direct_tangent(work, x, x, form=form)
+    np.testing.assert_array_equal(pattern.toarray(), np.eye(4, k=1))
+
+
+def test_direct_mixed_tangent_keeps_interleaved_packed_blocks_in_form_order():
+    def mixed(x):
+        return jnp.sum((x[:-1] + x[1:]) ** 2) + jnp.dot(x[:4], x[4:8])
+
+    form = FormSpec(
+        (
+            CoordinateBlock("u", 0, CoordinateRole.COLUMN, selection=(6, 1)),
+            CoordinateBlock("v", 0, CoordinateRole.ROW, selection=(5, 0)),
+            CoordinateBlock("p", 0, CoordinateRole.COLUMN, selection=(8, 3)),
+            CoordinateBlock("s", 0, CoordinateRole.ROW_AND_COLUMN, selection=(7, 2)),
+            CoordinateBlock("q", 0, CoordinateRole.ROW, selection=(4,)),
+        )
+    )
+    assert _direct_tangent(mixed, jnp.arange(9.0), form=form).shape == (5, 6)
+
+
+@pytest.mark.parametrize(
+    "empty_rows, empty_cols", [(True, False), (False, True), (True, True)]
+)
+def test_direct_tangent_keeps_empty_axes(empty_rows, empty_cols):
+    def work(v, u):
+        return jnp.dot(v, u)
+
+    form = FormSpec(
+        (
+            CoordinateBlock(
+                "v", 0, CoordinateRole.ROW, selection=() if empty_rows else None
+            ),
+            CoordinateBlock(
+                "u", 1, CoordinateRole.COLUMN, selection=() if empty_cols else None
+            ),
+        )
+    )
+    x = jnp.arange(3.0)
+    pattern = _direct_tangent(work, x, x, form=form)
+    assert pattern.shape == (0 if empty_rows else 3, 0 if empty_cols else 3)
+    assert pattern.nnz == 0
+
+
+@pytest.mark.parametrize("symmetric", [False, True])
+def test_projected_incoming_pattern_preserves_requested_orientations(symmetric):
+    source = sps.csr_matrix(([True, False, True], ([0, 1, 3], [3, 2, 1])), shape=(4, 4))
+    rows = np.array([0, 1], dtype=np.int64)
+    cols = np.array([2, 3], dtype=np.int64)
+    full = InteractionGraph(4)
+    projected = InteractionGraph(4, (rows, cols))
+    full.add_pattern(source, symmetric=symmetric)
+    projected.add_pattern(source, symmetric=symmetric)
+    pattern = projected.finalize()
+    _assert_csr_equal(pattern, full.finalize()[rows][:, cols])
+    assert pattern.nnz == (2 if symmetric else 1)
+
+
+def test_direct_tangent_projects_lifted_custom_jvp_interactions():
+    def primal(x):
+        return jnp.dot(lax.stop_gradient(x[:2]), x[2:])
+
+    custom = jax.custom_jvp(primal)
+
+    @custom.defjvp
+    def custom_jvp(primals, tangents):
+        (x,), (x_dot,) = primals, tangents
+        return primal(x), jnp.dot(x[:2], x_dot[2:])
+
+    form = FormSpec(
+        (
+            CoordinateBlock("v", 0, CoordinateRole.ROW, selection=(2, 3)),
+            CoordinateBlock("u", 0, CoordinateRole.COLUMN, selection=(1, 0)),
+        )
+    )
+    pattern = _direct_tangent(custom, jnp.arange(4.0), form=form)
+    np.testing.assert_array_equal(pattern.toarray(), np.fliplr(np.eye(2)))
 
 
 def test_energy_and_virtual_work_use_same_tangent_abstraction():
@@ -182,8 +299,8 @@ def test_sort_hessian_is_conservative_within_each_slice_only():
 
     expected = np.zeros((12, 12), dtype=bool)
     for rows in (
-        np.asarray([0, 1, 2, 6, 7, 8]),
-        np.asarray([3, 4, 5, 9, 10, 11]),
+        np.asarray([0, 1, 2, 6, 7, 8], dtype=np.int64),
+        np.asarray([3, 4, 5, 9, 10, 11], dtype=np.int64),
     ):
         expected[np.ix_(rows, rows)] = True
     np.testing.assert_array_equal(trace.hessian.toarray().astype(bool), expected)

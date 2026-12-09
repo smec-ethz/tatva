@@ -488,6 +488,23 @@ class SymbolicLayout:
     def has_identical_rows_and_columns(self) -> bool:
         return np.array_equal(self.row_columns, self.column_columns)
 
+    def _tangent_axes(
+        self,
+    ) -> tuple[slice | NDArray[np.int64], slice | NDArray[np.int64]]:
+        def select(blocks: tuple[SymbolicBlock, ...]) -> slice | NDArray[np.int64]:
+            if not blocks:
+                return slice(0, 0)
+            start = blocks[0].offset
+            stop = blocks[-1].offset + blocks[-1].size
+            if stop - start == sum(block.size for block in blocks):
+                return slice(start, stop)
+            return np.concatenate([block.columns for block in blocks])
+
+        return (
+            select(tuple(b for b in self.blocks if b.size and b.role.is_row)),
+            select(tuple(b for b in self.blocks if b.size and b.role.is_column)),
+        )
+
     def seed_inputs(
         self,
         form: FormSpec,
