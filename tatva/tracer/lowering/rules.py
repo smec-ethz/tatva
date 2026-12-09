@@ -191,6 +191,43 @@ def lower_concatenate(
     return (result,)
 
 
+def _rebase_gather_indices(values, global_indices: np.ndarray):
+    """Map global indices to local positions, using the local extent for misses."""
+    size = global_indices.size
+    first, last = int(global_indices[0]), int(global_indices[-1])
+    span = last - first + 1
+    position_dtype = jnp.int64 if values.dtype.itemsize >= 8 else jnp.int32
+
+    if span <= 2 * size:
+        inside = (values >= first) & (values <= last)
+        offsets = jnp.where(inside, values, first) - first
+        if span == size:
+            positions = offsets.astype(position_dtype)
+        else:
+            # Bound lookup storage by the number of retained coordinates.
+            lookup = np.full(span, size, dtype=position_dtype)
+            lookup[global_indices - first] = np.arange(size, dtype=position_dtype)
+            positions = jnp.asarray(lookup)[offsets]
+        return jnp.where(inside, positions, size).astype(values.dtype)
+
+    # For sparse selections, search the sorted coordinates without allocating
+    # a table proportional to the global span or staging a SearchSorted HiPrim.
+    coordinates = jnp.asarray(global_indices, dtype=values.dtype)
+
+    def narrow(_step, bounds):
+        low, high = bounds
+        mid = low + ((high - low) >> 1)
+        before = coordinates[mid] < values
+        return jnp.where(before, mid, low), jnp.where(before, high, mid)
+
+    low = jnp.zeros(values.shape, dtype=position_dtype)
+    high = jnp.full(values.shape, size - 1, dtype=position_dtype)
+    _, positions = lax.fori_loop(0, (size - 1).bit_length(), narrow, (low, high))
+    return jnp.where(coordinates[positions] == values, positions, size).astype(
+        values.dtype
+    )
+
+
 def lower_gather(ctx: LoweringContext) -> tuple[Any, ...]:
     operand = _input(ctx, 0)
     route_plan = ctx.plan.route
@@ -202,20 +239,7 @@ def lower_gather(ctx: LoweringContext) -> tuple[Any, ...]:
         route = route_plan.local
         for rebase in route.rebases:
             values = indices[..., rebase.component]
-            global_indices = jnp.asarray(
-                rebase.global_indices,
-                dtype=values.dtype,
-            )
-            positions = jnp.searchsorted(global_indices, values)
-            safe = jnp.minimum(positions, global_indices.size - 1)
-            matched = (positions < global_indices.size) & (
-                global_indices[safe] == values
-            )
-            # An unmatched global coordinate is outside the compact operand.
-            # Keep it out of bounds rather than accidentally aliasing a local row.
-            local = jnp.where(matched, positions, global_indices.size).astype(
-                values.dtype
-            )
+            local = _rebase_gather_indices(values, rebase.global_indices)
             component = rebase.component
             indices = jnp.concatenate(
                 (
@@ -236,7 +260,7 @@ def lower_gather(ctx: LoweringContext) -> tuple[Any, ...]:
         return (result,)
 
     if not isinstance(route_plan.local, LocalGatherRoute):
-        raise RuntimeError("gather requires a localized gather route")
+        raise RuntimeError("gather requires a localized gather route")  # ruff: ignore[type-check-without-type-error]
     route = route_plan.local
     flat_operand = jnp.ravel(operand)
     rows = route.source_rows

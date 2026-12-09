@@ -18,6 +18,7 @@ from tatva.tracer.local.liveness import DemandSeed, backpropagate_plan_demand
 from tatva.tracer.local.localize import LocalDynamicGatherRoute
 from tatva.tracer.local.plan import build_rank_local_plan, pending_routes
 from tatva.tracer.lowering.executor import _execute_frame, _frame_outputs
+from tatva.tracer.lowering.rules import _rebase_gather_indices
 from tatva.tracer.program.analysis import analyze
 from tatva.tracer.program.concrete_resolver import ConcreteResolver
 from tatva.tracer.program.contributions import ValueRef
@@ -139,6 +140,22 @@ def test_custom_jvp_lu_pivot_gather_stays_in_selected_batch_domain():
         lambda flat: jnp.sum(run_local(flat.reshape(x_local.shape)))
     )(x_local.ravel())
     require_registered_operations(local_jaxpr.jaxpr)
+
+
+def test_gather_rebase_preserves_missing_coordinates():
+    values = jnp.array([-1, 1, 2, 3, 4, 6, 100, 101], dtype=jnp.int32)
+    for coordinates, expected in [
+        ([1, 2, 3], [3, 0, 1, 2, 3, 3, 3, 3]),
+        ([1, 3, 6], [3, 0, 3, 1, 3, 2, 3, 3]),
+        ([1, 6, 100], [3, 0, 3, 3, 3, 1, 2, 3]),
+    ]:
+        global_indices = np.asarray(coordinates, dtype=np.int64)
+
+        def rebase(indices, global_indices=global_indices):
+            return _rebase_gather_indices(indices, global_indices)
+
+        np.testing.assert_array_equal(jax.jit(rebase)(values), expected)
+        require_registered_operations(jax.make_jaxpr(rebase)(values).jaxpr)
 
 
 def test_public_functional_custom_jvp_lu_distributes_without_global_lu():
