@@ -27,9 +27,12 @@ import scipy.sparse as sps
 from jax_autovmap import autovmap
 
 from tatva.sparse import pattern_from_energy, pattern_from_virtual_work
+from tatva.sparse import tracer as tracer_mod
 from tatva.sparse.tracer import (
     CouplingAccumulator,
     SparseDepSet,
+    _broadcast_single_row,
+    _take_rows,
     _unwrap_jit,
 )
 
@@ -946,3 +949,93 @@ def test_ffi_call_default_dense_registered_block_diagonal():
         assert nz_set(pat_sparse) == _tridiagonal(M)
     finally:
         _ELEMENTWISE_FFI_TARGETS.discard(target)
+
+
+def test_take_rows_promotes_to_int64_only_when_overflowing(monkeypatch):
+    """``_take_rows`` promotes ``indptr``/``indices`` to ``int64`` only when output nnz
+    exceeds ``_INT32_MAX``, and never mutates the caller's ``dep`` matrix."""
+    monkeypatch.setattr(tracer_mod, "_INT32_MAX", 10)
+
+    seen_dtypes: list[np.dtype] = []
+    orig_fancy = sps.csr_matrix._major_index_fancy
+
+    def spy_fancy(self, idx):
+        seen_dtypes.append(self.indptr.dtype)
+        return orig_fancy(self, idx)
+
+    monkeypatch.setattr(sps.csr_matrix, "_major_index_fancy", spy_fancy)
+
+    dense = np.array(
+        [
+            [1, 1, 1, 0, 0],
+            [0, 1, 1, 1, 0],
+            [0, 0, 1, 1, 1],
+        ],
+        dtype=bool,
+    )
+    dep = sps.csr_matrix(dense)
+    assert dep.indptr.dtype == np.int32
+
+    # 3 rows * 3 nnz/row = 9 <= 10 -> stays int32
+    idx_small = np.array([0, 1, 2])
+    out_small = _take_rows(dep, idx_small)
+    assert seen_dtypes[-1] == np.int32
+    np.testing.assert_array_equal(out_small.toarray(), dense[idx_small])
+
+    # 4 rows * 3 nnz/row = 12 > 10 -> promoted to int64 inside _major_index_fancy
+    idx_large = np.array([0, 1, 2, 0])
+    out_large = _take_rows(dep, idx_large)
+    assert seen_dtypes[-1] == np.int64
+    np.testing.assert_array_equal(out_large.toarray(), dense[idx_large])
+    assert dep.indptr.dtype == np.int32
+    assert dep.indices.dtype == np.int32
+
+
+def test_broadcast_to_empty_and_int64_promotion(monkeypatch):
+    """``SparseDepSet.broadcast_to`` short-circuits empty deps and promotes to ``int64``
+    when the broadcasted nnz exceeds ``_INT32_MAX`` without mutating ``self.dep``."""
+    empty = SparseDepSet.empty((2, 1), n_dofs=5)
+    b_empty = empty.broadcast_to((2, 4))
+    assert b_empty.shape == (2, 4)
+    assert b_empty.dep.shape == (8, 5)
+    assert b_empty.dep.nnz == 0
+
+    monkeypatch.setattr(tracer_mod, "_INT32_MAX", 10)
+    seen_dtypes: list[np.dtype] = []
+    orig_fancy = sps.csr_matrix._major_index_fancy
+
+    def spy_fancy(self, idx):
+        seen_dtypes.append(self.indptr.dtype)
+        return orig_fancy(self, idx)
+
+    monkeypatch.setattr(sps.csr_matrix, "_major_index_fancy", spy_fancy)
+
+    dense = np.array([[1, 1, 1, 0], [0, 1, 1, 1]], dtype=bool)
+    sds = SparseDepSet(sps.csr_matrix(dense), (2, 1))
+    out = sds.broadcast_to((2, 2))  # 4 rows * 3 nnz/row = 12 > 10
+    assert seen_dtypes[-1] == np.int64
+    assert out.shape == (2, 2)
+    np.testing.assert_array_equal(
+        out.dep.toarray(), np.broadcast_to(dense[:, None, :], (2, 2, 4)).reshape(4, 4)
+    )
+    assert sds.dep.indptr.dtype == np.int32
+
+
+def test_broadcast_single_row_int64_promotion(monkeypatch):
+    """``_broadcast_single_row`` builds ``int64`` ``indptr`` when ``N * m > _INT32_MAX``."""
+    monkeypatch.setattr(tracer_mod, "_INT32_MAX", 10)
+
+    seen_indptr_dtypes: list[np.dtype] = []
+    orig_csr = sps.csr_matrix
+
+    def spy_csr(arg1, *args, **kwargs):
+        if isinstance(arg1, tuple) and len(arg1) == 3:
+            seen_indptr_dtypes.append(np.asarray(arg1[2]).dtype)
+        return orig_csr(arg1, *args, **kwargs)
+
+    monkeypatch.setattr(tracer_mod.sps, "csr_matrix", spy_csr)
+
+    row = orig_csr(np.array([[1, 0, 1, 1]], dtype=bool))
+    out = _broadcast_single_row(row, 4)  # 4 * 3 = 12 > 10
+    assert seen_indptr_dtypes[-1] == np.int64
+    np.testing.assert_array_equal(out.toarray(), np.tile(row.toarray(), (4, 1)))
