@@ -15,6 +15,7 @@
 # You should have received a copy of the GNU Lesser General Public License
 # along with tatva.  If not, see <https://www.gnu.org/licenses/>.
 
+import hashlib
 import inspect
 import warnings
 from collections.abc import Callable, Sequence
@@ -27,6 +28,8 @@ from jax import Array
 from jax.extend.core import Jaxpr, JaxprEqn, Literal, Var
 
 P = ParamSpec("P")
+
+_INT32_MAX = np.iinfo(np.int32).max
 
 
 def _get_shape(var: Var | Literal) -> tuple[int, ...]:
@@ -103,6 +106,27 @@ def _unwrap_jit(fn):
     return fn
 
 
+def _take_rows(
+    dep: sps.csr_matrix, row_indices: np.ndarray | Sequence[int]
+) -> sps.csr_matrix:
+    """Fancy-index rows of a CSR matrix, promoting to int64 if output nnz overflows int32."""
+    idx = np.asarray(row_indices)
+    if dep.indptr.dtype == np.int32 and idx.size > 0 and dep.nnz > 0:
+        row_nnz = np.diff(dep.indptr)
+        if int(row_nnz.max()) * idx.size > _INT32_MAX:
+            total_nnz = int(row_nnz[idx].sum(dtype=np.int64))
+            if total_nnz > _INT32_MAX:
+                # Assign int64 index arrays directly onto a fresh shell so SciPy's
+                # csr_matrix.__init__ does not downcast them back to int32 before
+                # _major_index_fancy runs, and without mutating the caller's dep.
+                dep64 = sps.csr_matrix(dep.shape, dtype=dep.dtype)
+                dep64.data = dep.data
+                dep64.indices = dep.indices.astype(np.int64, copy=False)
+                dep64.indptr = dep.indptr.astype(np.int64, copy=False)
+                dep = dep64
+    return dep[idx]
+
+
 def _broadcast_single_row(row: sps.csr_matrix, N: int) -> sps.csr_matrix:
     """Replicate a single-row CSR matrix N times, ~250x faster than sps.vstack([row]*N).
 
@@ -114,8 +138,9 @@ def _broadcast_single_row(row: sps.csr_matrix, N: int) -> sps.csr_matrix:
     m = row.nnz
     if m == 0:
         return sps.csr_matrix((N, row.shape[1]), dtype=row.dtype)
-    indptr = np.arange(N + 1, dtype=row.indptr.dtype) * m
-    indices = np.tile(row.indices, N)
+    idx_dtype = np.int64 if N * m > _INT32_MAX else row.indptr.dtype
+    indptr = np.arange(N + 1, dtype=idx_dtype) * m
+    indices = np.tile(row.indices.astype(idx_dtype, copy=False), N)
     data = np.tile(row.data, N)
     return sps.csr_matrix((data, indices, indptr), shape=(N, row.shape[1]))
 
@@ -214,7 +239,10 @@ def _dot_general_out_dep(
         else np.zeros(n_out, int)
     )
     out_dep = (
-        (lhs_red[lhs_keys].astype(np.int8) + rhs_red[rhs_keys].astype(np.int8))
+        (
+            _take_rows(lhs_red, lhs_keys).astype(np.int8)
+            + _take_rows(rhs_red, rhs_keys).astype(np.int8)
+        )
         .astype(bool)
         .tocsr()
     )
@@ -229,7 +257,7 @@ class CouplingAccumulator:
         self.n_dofs = n_dofs
         self._row_chunks: list[np.ndarray] = []
         self._col_chunks: list[np.ndarray] = []
-        self._seen_fingerprints: set[int] = set()
+        self._seen_fingerprints: set[tuple[bytes, int, int, int, int | None]] = set()
 
     def add_coords(self, rows: np.ndarray, cols: np.ndarray) -> None:
         """Append a chunk of coordinate pairs without converting to Python lists."""
@@ -246,13 +274,15 @@ class CouplingAccumulator:
         if dep.nnz == 0:
             return
         # Fingerprint: identical (indptr, indices) + split → identical couplings
-        fp = hash(
-            (
-                dep.indptr.tobytes(),
-                dep.indices.tobytes(),
-                trial_test_split,
-                dep.shape[1],
-            )
+        h = hashlib.blake2b(digest_size=16)
+        h.update(np.ascontiguousarray(dep.indptr).data)
+        h.update(np.ascontiguousarray(dep.indices).data)
+        fp = (
+            h.digest(),
+            dep.indptr.dtype.num,
+            dep.shape[0],
+            dep.shape[1],
+            trial_test_split,
         )
         if fp in self._seen_fingerprints:
             return
@@ -492,9 +522,11 @@ class SparseDepSet:
         S_in = self.shape
         if S_in == S_out:
             return self
+        if self.dep.nnz == 0:
+            return SparseDepSet.empty(S_out, self.dep.shape[1])
         src_indices = np.arange(int(np.prod(S_in))).reshape(S_in)
         mapped_indices = np.broadcast_to(src_indices, S_out).ravel()
-        return SparseDepSet(self.dep[mapped_indices], S_out)
+        return SparseDepSet(_take_rows(self.dep, mapped_indices), S_out)
 
     def record_couplings(
         self,
@@ -1235,10 +1267,18 @@ class Handlers:
     ) -> None:
         in_d = [state.get(v) for v in eqn.invars]
         oshp = _get_shape(eqn.outvars[0]) if eqn.outvars else ()
-        dep_out = (
-            in_d[0].broadcast_to(oshp).dep + in_d[1].broadcast_to(oshp).dep
-        ).tocsr()
-        dep_out.data[:] = 1
+        if in_d[0].dep.nnz == 0:
+            dep_out = in_d[1].broadcast_to(oshp).dep
+        elif in_d[1].dep.nnz == 0:
+            dep_out = in_d[0].broadcast_to(oshp).dep
+        else:
+            b0 = in_d[0].broadcast_to(oshp).dep
+            b1 = in_d[1].broadcast_to(oshp).dep
+            if b0 is b1:
+                dep_out = b0
+            else:
+                dep_out = (b0 + b1).tocsr()
+                dep_out.data[:] = 1
         state.set(eqn.outvars[0], SparseDepSet(dep_out, oshp))
 
     @staticmethod
@@ -1279,6 +1319,9 @@ class Handlers:
         if not shape:
             state.set(eqn.outvars[0], d.copy())
             return
+        if d.dep.nnz == 0:
+            state.set(eqn.outvars[0], SparseDepSet.empty(oshp, state.n_dofs))
+            return
         src_indices = np.arange(int(np.prod(d.shape))).reshape(d.shape)
         new_shape = [1] * len(oshp)
         for i, b in enumerate(bdims):
@@ -1286,7 +1329,9 @@ class Handlers:
         mapped_src_indices = np.broadcast_to(
             src_indices.reshape(new_shape), oshp
         ).ravel()
-        state.set(eqn.outvars[0], SparseDepSet(d.dep[mapped_src_indices], oshp))
+        state.set(
+            eqn.outvars[0], SparseDepSet(_take_rows(d.dep, mapped_src_indices), oshp)
+        )
 
     @staticmethod
     @TRACER_REGISTRY.register("reshape")
@@ -1312,7 +1357,7 @@ class Handlers:
         oshp = _get_shape(eqn.outvars[0]) if eqn.outvars else ()
         arr_indices = np.arange(int(np.prod(in_d[0].shape))).reshape(in_d[0].shape)
         perm = np.transpose(arr_indices, eqn.params["permutation"]).ravel()
-        state.set(eqn.outvars[0], SparseDepSet(in_d[0].dep[perm], oshp))
+        state.set(eqn.outvars[0], SparseDepSet(_take_rows(in_d[0].dep, perm), oshp))
 
     @staticmethod
     @TRACER_REGISTRY.register("squeeze")
@@ -1341,7 +1386,9 @@ class Handlers:
         st = eqn.params["strides"] or [1] * len(ss)
         slc = tuple(slice(s, l, t) for s, l, t in zip(ss, ls, st))
         sliced_indices = arr_indices[slc].ravel()
-        state.set(eqn.outvars[0], SparseDepSet(in_d[0].dep[sliced_indices], oshp))
+        state.set(
+            eqn.outvars[0], SparseDepSet(_take_rows(in_d[0].dep, sliced_indices), oshp)
+        )
 
     @staticmethod
     @TRACER_REGISTRY.register("concatenate")
@@ -1361,7 +1408,9 @@ class Handlers:
             offset += size
         stacked_dep = sps.vstack([b.dep for b in in_d], format="csr")
         concat_idx = np.concatenate(idx_arrays, axis=eqn.params["dimension"]).ravel()
-        state.set(eqn.outvars[0], SparseDepSet(stacked_dep[concat_idx], oshp))
+        state.set(
+            eqn.outvars[0], SparseDepSet(_take_rows(stacked_dep, concat_idx), oshp)
+        )
 
     @staticmethod
     @TRACER_REGISTRY.register("stack")
@@ -1387,7 +1436,9 @@ class Handlers:
             offset += size
         stacked_dep = sps.vstack([b.dep for b in in_d], format="csr")
         stack_idx = np.stack(idx_arrays, axis=eqn.params["axis"]).ravel()
-        state.set(eqn.outvars[0], SparseDepSet(stacked_dep[stack_idx], oshp))
+        state.set(
+            eqn.outvars[0], SparseDepSet(_take_rows(stacked_dep, stack_idx), oshp)
+        )
 
     @staticmethod
     @TRACER_REGISTRY.register("split", "unstack")
@@ -1420,7 +1471,7 @@ class Handlers:
             piece = np.take(
                 src_indices, np.arange(offset, offset + size), axis=axis
             ).ravel()
-            state.set(outvar, SparseDepSet(d.dep[piece], oshp))
+            state.set(outvar, SparseDepSet(_take_rows(d.dep, piece), oshp))
             offset += size
 
     @staticmethod
@@ -1443,7 +1494,7 @@ class Handlers:
             for ax in range(len(shape))
         )
         rev_idx = src[slicer].ravel()
-        state.set(eqn.outvars[0], SparseDepSet(d.dep[rev_idx], shape))
+        state.set(eqn.outvars[0], SparseDepSet(_take_rows(d.dep, rev_idx), shape))
 
     @staticmethod
     @TRACER_REGISTRY.register("pad")
@@ -1574,10 +1625,18 @@ class Handlers:
     ) -> None:
         in_d = [state.get(v) for v in eqn.invars]
         oshp = _get_shape(eqn.outvars[0]) if eqn.outvars else ()
-        dep_out = (
-            in_d[0].broadcast_to(oshp).dep + in_d[1].broadcast_to(oshp).dep
-        ).tocsr()
-        dep_out.data[:] = 1
+        if in_d[0].dep.nnz == 0:
+            dep_out = in_d[1].broadcast_to(oshp).dep
+        elif in_d[1].dep.nnz == 0:
+            dep_out = in_d[0].broadcast_to(oshp).dep
+        else:
+            b0 = in_d[0].broadcast_to(oshp).dep
+            b1 = in_d[1].broadcast_to(oshp).dep
+            if b0 is b1:
+                dep_out = b0
+            else:
+                dep_out = (b0 + b1).tocsr()
+                dep_out.data[:] = 1
         combined = SparseDepSet(dep_out, oshp)
         state.set(eqn.outvars[0], combined)
 
@@ -1682,7 +1741,8 @@ class Handlers:
                     slc = (rows,) + tuple(slice(None, s) for s in ss[1:])
                     flat_src_indices = arr_indices[slc].ravel()
                     state.set(
-                        eqn.outvars[0], SparseDepSet(d_src.dep[flat_src_indices], oshp)
+                        eqn.outvars[0],
+                        SparseDepSet(_take_rows(d_src.dep, flat_src_indices), oshp),
                     )
                     return
 
@@ -1706,7 +1766,8 @@ class Handlers:
                             arr_indices[r, c0 : c0 + n_cols].tolist()
                         )
                     state.set(
-                        eqn.outvars[0], SparseDepSet(d_src.dep[flat_src_indices], oshp)
+                        eqn.outvars[0],
+                        SparseDepSet(_take_rows(d_src.dep, flat_src_indices), oshp),
                     )
                     return
 
@@ -1725,7 +1786,8 @@ class Handlers:
                         src_idx = tuple(int(idx[k, j]) for j in range(idx.shape[1]))
                         flat_src_indices.append(arr_indices[src_idx])
                     state.set(
-                        eqn.outvars[0], SparseDepSet(d_src.dep[flat_src_indices], oshp)
+                        eqn.outvars[0],
+                        SparseDepSet(_take_rows(d_src.dep, flat_src_indices), oshp),
                     )
                     return
             except Exception:
@@ -1928,7 +1990,7 @@ class Handlers:
             # Vectorized construction of stacked output dependencies
             C_active = (A_active + B_active).astype(bool).tocsr()
             repeat_indices = np.repeat(np.arange(B), S_out)
-            stacked_dep = C_active[repeat_indices]
+            stacked_dep = _take_rows(C_active, repeat_indices)
 
             state.set(eqn.outvars[0], SparseDepSet(stacked_dep, oshp))
         else:
@@ -2109,20 +2171,28 @@ class Handlers:
                 local_indptr = local_dep.indptr
                 local_indices = local_dep.indices
                 local_data = local_dep.data
+                base_step = int(local_indptr[-1])
+                idx_dtype = (
+                    np.int64
+                    if batch_size * base_step > _INT32_MAX
+                    else local_indptr.dtype
+                )
                 # build (batch_size * sz, n_local_dofs) by tiling rows
-                tiled_indices = np.tile(local_indices, batch_size)
+                tiled_indices = np.tile(
+                    local_indices.astype(idx_dtype, copy=False), batch_size
+                )
                 tiled_data = np.tile(local_data, batch_size)
                 # Each tile has the same row-nnz layout; total rows = batch_size * sz.
                 # Vectorized tiled indptr: row r of tile i -> local_indptr[r] + i*base_step
                 # (avoids an O(batch_size) Python comprehension).
-                base_step = local_indptr[-1]
-                base = local_indptr[:-1]
+                base = local_indptr[:-1].astype(idx_dtype, copy=False)
                 tiled_indptr = (
-                    base[None, :] + (np.arange(batch_size) * base_step)[:, None]
+                    base[None, :]
+                    + (np.arange(batch_size, dtype=idx_dtype) * base_step)[:, None]
                 ).ravel()
                 tiled_indptr = np.concatenate(
-                    [tiled_indptr, np.array([batch_size * base_step])]
-                ).astype(local_indptr.dtype)
+                    [tiled_indptr, np.array([batch_size * base_step], dtype=idx_dtype)]
+                )
                 sub_dep = sps.csr_matrix(
                     (tiled_data, tiled_indices, tiled_indptr),
                     shape=(batch_size * sz, n_local_dofs),
@@ -2269,7 +2339,7 @@ class Handlers:
                 indices_list.append(start_indices[:, None] + np.arange(sz)[None, :])
             perm_idx = np.hstack(indices_list).ravel()
 
-            In_all = dep_all[perm_idx]
+            In_all = _take_rows(dep_all, perm_idx)
 
             for i in range(len(eqn.outvars) - num_carry):
                 sub_y = sub.outvars[num_carry + i]
