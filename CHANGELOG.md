@@ -5,6 +5,13 @@ from conventional commits.
 All notable changes to this project will be documented here, following
 [Semantic Versioning](https://semver.org/).
 
+## [0.12.1](https://github.com/smec-ethz/tatva/compare/v0.12.0...v0.12.1) (2026-12-15)
+
+
+### Bug Fixes
+
+* add casting of int32 dep to int64 when total_nnz exceeds 32 limit ([8d22c90](https://github.com/smec-ethz/tatva/commit/8d22c902a8d1921206f8a001ba312bc5bd868f93))
+
 ## [0.12.0](https://github.com/smec-ethz/tatva/compare/v0.11.7...v0.12.0) (2026-12-08)
 
 
