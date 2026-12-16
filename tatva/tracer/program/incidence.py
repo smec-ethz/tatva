@@ -1,8 +1,8 @@
 """Contribution-block to coordinate incidence construction.
 
-Contribution domains are split into deterministic blocks. ``TaggedDemand``
-then propagates their sparse entry/block relations together in one reverse
-traversal. A ``FormSpec`` projects root-input demand into each declared
+A forward pass marks variables reachable from the declared coordinates.
+``TaggedDemand`` propagates sparse entry/block relations along those paths in
+one reverse traversal. A ``FormSpec`` projects root-input demand into each declared
 coordinate block, so energy, weak, and mixed forms reuse the same tagged trace.
 The normal distributed-planning path walks ``JaxprPlan`` templates and creates
 only temporary concrete frames for demanded nested iterations.
@@ -190,7 +190,9 @@ def _backprop_plan_call(
     spec: CallSpec,
     output_demands: tuple[Tagged, ...],
     seed_node: _TaggedSeedNode,
+    activity: tuple[bool, ...],
 ) -> tuple[tuple[Tagged, ...], TaggedTraversalSummary]:
+    indices = spec.resolved_input_indices(len(activity))
     child_frame = resolver.call_frame(frame, eqn_plan)
     step = child_frame.path[-1]
 
@@ -202,13 +204,13 @@ def _backprop_plan_call(
             child_frame,
             resolver,
             child_seed or _TaggedSeedNode(),
+            input_activity=tuple(activity[i] for i in indices),
             output_demands=output_demands,
         )
     finally:
         resolver.release(child_frame)
 
     outer: list[Tagged] = [None] * len(eqn_plan.eqn.invars)
-    indices = spec.resolved_input_indices(len(outer))
 
     if len(indices) != len(child.input_demands):
         raise RuntimeError("call child tagged-demand/input boundary mismatch")
@@ -226,6 +228,7 @@ def _backprop_plan_custom_jvp(
     spec: CustomJvpSpec,
     output_demands: tuple[Tagged, ...],
     seed_node: _TaggedSeedNode,
+    activity: tuple[bool, ...],
 ) -> tuple[tuple[Tagged, ...], TaggedTraversalSummary]:
     primal_frame, jvp_frame = resolver.custom_jvp_frames(frame, eqn_plan)
     jvp_step = jvp_frame.path[-1]
@@ -246,6 +249,11 @@ def _backprop_plan_custom_jvp(
                 jvp_frame,
                 resolver,
                 _seed_child(seed_node, jvp_step) or _TaggedSeedNode(),
+                input_activity=tuple(
+                    binding.primal_output_index is not None
+                    or activity[binding.operand_index]
+                    for binding in spec.jvp_bindings
+                ),
                 output_demands=tuple(jvp_outputs),
             )
             updated = list(demands)
@@ -274,6 +282,7 @@ def _backprop_plan_cond(
     spec: CondSpec,
     output_demands: tuple[Tagged, ...],
     seed_node: _TaggedSeedNode,
+    activity: tuple[bool, ...],
 ) -> tuple[tuple[Tagged, ...], TaggedTraversalSummary]:
     _branch_index, child_frame = resolver.cond_frame(frame, eqn_plan)
     step = child_frame.path[-1]
@@ -283,6 +292,10 @@ def _backprop_plan_cond(
             child_frame,
             resolver,
             _seed_child(seed_node, step) or _TaggedSeedNode(),
+            input_activity=tuple(
+                activity[spec.outer_input_index(i, outer_arity=len(activity))]
+                for i in range(len(child_frame.plan.jaxpr.invars))
+            ),
             output_demands=output_demands,
         )
     finally:
@@ -332,6 +345,7 @@ def _backprop_plan_map_unrolled(
     spec: MapSpec,
     output_demands: tuple[Tagged, ...],
     seed_node: _TaggedSeedNode,
+    activity: tuple[bool, ...],
 ) -> tuple[tuple[Tagged, ...], TaggedTraversalSummary]:
     eqn = eqn_plan.eqn
     outer: list[Tagged] = [None] * len(eqn.invars)
@@ -352,6 +366,7 @@ def _backprop_plan_map_unrolled(
                 child_frame,
                 resolver,
                 _seed_child(seed_node, step) or _TaggedSeedNode(),
+                input_activity=activity,
                 output_demands=child_outputs,
             )
         finally:
@@ -426,6 +441,7 @@ def _backprop_plan_map_template(
     resolver: ConcreteResolver,
     spec: MapSpec,
     output_demands: tuple[Tagged, ...],
+    activity: tuple[bool, ...],
 ) -> tuple[tuple[Tagged, ...], TaggedTraversalSummary]:
     program = resolver.batched_map_program(eqn_plan)
 
@@ -439,7 +455,7 @@ def _backprop_plan_map_template(
 
     if outputs is None:
         return _backprop_plan_map_unrolled(
-            eqn_plan, frame, resolver, spec, output_demands, _TaggedSeedNode()
+            eqn_plan, frame, resolver, spec, output_demands, _TaggedSeedNode(), activity
         )
 
     child = resolver.batched_map_frame(frame, eqn_plan, program, analysis=True)
@@ -450,6 +466,7 @@ def _backprop_plan_map_template(
             child,
             resolver,
             _TaggedSeedNode(),
+            input_activity=activity,
             output_demands=outputs,
         )
     finally:
@@ -468,13 +485,16 @@ def _backprop_plan_map(
     spec: MapSpec,
     output_demands: tuple[Tagged, ...],
     seed_node: _TaggedSeedNode,
+    activity: tuple[bool, ...],
 ) -> tuple[tuple[Tagged, ...], TaggedTraversalSummary]:
     if _map_has_explicit_child_seed(eqn_plan, seed_node):
         return _backprop_plan_map_unrolled(
-            eqn_plan, frame, resolver, spec, output_demands, seed_node
+            eqn_plan, frame, resolver, spec, output_demands, seed_node, activity
         )
 
-    return _backprop_plan_map_template(eqn_plan, frame, resolver, spec, output_demands)
+    return _backprop_plan_map_template(
+        eqn_plan, frame, resolver, spec, output_demands, activity
+    )
 
 
 def _scan_active_prefix(
@@ -559,6 +579,7 @@ def _backprop_plan_scan(
     spec: ScanSpec,
     output_demands: tuple[Tagged, ...],
     seed_node: _TaggedSeedNode,
+    activity: tuple[bool, ...],
 ) -> tuple[tuple[Tagged, ...], TaggedTraversalSummary]:
     if spec.num_carry <= 0:
         raise RuntimeError("carry-free scan should be represented as a map")
@@ -575,6 +596,12 @@ def _backprop_plan_scan(
             TaggedTraversalSummary(NestedKind.SCAN),
         )
 
+    # A carry seeded by a constant may become active in a later iteration.
+    body_activity = (
+        activity[: spec.num_consts]
+        + (True,) * spec.num_carry
+        + activity[spec.num_consts + spec.num_carry :]
+    )
     snapshots = _scan_carry_snapshots(eqn_plan, frame, resolver, spec, execution_prefix)
     num_xs = len(eqn.invars) - spec.num_consts - spec.num_carry
     carry = list(output_demands[: spec.num_carry])
@@ -602,6 +629,7 @@ def _backprop_plan_scan(
                 child_frame,
                 resolver,
                 child_seed or _TaggedSeedNode(),
+                input_activity=body_activity,
                 output_demands=child_outputs,
             )
         finally:
@@ -634,6 +662,7 @@ def _backprop_plan_linear_solve(
     spec: LinearSolveSpec,
     output_demands: tuple[Tagged, ...],
     seed_node: _TaggedSeedNode,
+    activity: tuple[bool, ...],
 ) -> tuple[tuple[Tagged, ...], TaggedTraversalSummary]:
     eqn = eqn_plan.eqn
     outer: list[Tagged] = [None] * len(eqn.invars)
@@ -696,6 +725,11 @@ def _backprop_plan_linear_solve(
                 child_frame,
                 resolver,
                 _seed_child(seed_node, step) or _TaggedSeedNode(),
+                input_activity=tuple(
+                    binding.outer_input_index is None
+                    or activity[binding.outer_input_index]
+                    for binding in callback.inputs
+                ),
                 output_demands=callback_outputs,
             )
             for binding, demand in zip(
@@ -727,17 +761,36 @@ def _backprop_tagged_plan(
     resolver: ConcreteResolver,
     seed_node: _TaggedSeedNode,
     *,
+    input_activity: tuple[bool, ...] | None = None,
     output_demands: tuple[Tagged, ...] | None = None,
 ) -> JaxprTaggedTrace:
     if frame.plan is not plan:
         raise ValueError("tagged traversal plan does not match concrete frame")
 
     jaxpr = plan.jaxpr
+    # Incidence needs only paths back to selected coordinates. Keep this
+    # separate from executable liveness, which also needs constant inputs.
+    if input_activity is None:
+        input_activity = (True,) * len(jaxpr.invars)
+    active = {
+        var
+        for var, enabled in zip(jaxpr.invars, input_activity, strict=True)
+        if enabled
+    }
+
+    def is_active(atom) -> bool:
+        return isinstance(atom, Var) and atom in active
+
+    for eqn in jaxpr.eqns:
+        if any(map(is_active, eqn.invars)):
+            active.update(eqn.outvars)
+
     demands: dict[Var, TaggedDemand] = {}
     nested_traces: dict[int, object] = {}
 
     for var, demand in seed_node.values.items():
-        _add_tagged(demands, var, demand)
+        if is_active(var):
+            _add_tagged(demands, var, demand)
 
     if output_demands is not None:
         if len(output_demands) != len(jaxpr.outvars):
@@ -746,10 +799,13 @@ def _backprop_tagged_plan(
                 f"JAXPR with {len(jaxpr.outvars)} outputs"
             )
         for atom, demand in zip(jaxpr.outvars, output_demands, strict=True):
-            _add_tagged(demands, atom, demand)
+            if is_active(atom):
+                _add_tagged(demands, atom, demand)
 
     for eqn_plan in reversed(plan.eqns):
         eqn = eqn_plan.eqn
+        if not any(map(is_active, eqn.outvars)):
+            continue
         outputs = tuple(demands.get(outvar) for outvar in eqn.outvars)
         nested = eqn_plan.nested
 
@@ -764,30 +820,31 @@ def _backprop_tagged_plan(
             if all(demand is None for demand in outputs) and not has_child_seed:
                 continue
 
+            activity = tuple(map(is_active, eqn.invars))
             spec = nested.spec
             if isinstance(spec, CallSpec):
                 inputs, summary = _backprop_plan_call(
-                    eqn_plan, frame, resolver, spec, outputs, seed_node
+                    eqn_plan, frame, resolver, spec, outputs, seed_node, activity
                 )
             elif isinstance(spec, CustomJvpSpec):
                 inputs, summary = _backprop_plan_custom_jvp(
-                    eqn_plan, frame, resolver, spec, outputs, seed_node
+                    eqn_plan, frame, resolver, spec, outputs, seed_node, activity
                 )
             elif isinstance(spec, CondSpec):
                 inputs, summary = _backprop_plan_cond(
-                    eqn_plan, frame, resolver, spec, outputs, seed_node
+                    eqn_plan, frame, resolver, spec, outputs, seed_node, activity
                 )
             elif isinstance(spec, MapSpec):
                 inputs, summary = _backprop_plan_map(
-                    eqn_plan, frame, resolver, spec, outputs, seed_node
+                    eqn_plan, frame, resolver, spec, outputs, seed_node, activity
                 )
             elif isinstance(spec, ScanSpec):
                 inputs, summary = _backprop_plan_scan(
-                    eqn_plan, frame, resolver, spec, outputs, seed_node
+                    eqn_plan, frame, resolver, spec, outputs, seed_node, activity
                 )
             elif isinstance(spec, LinearSolveSpec):
                 inputs, summary = _backprop_plan_linear_solve(
-                    eqn_plan, frame, resolver, spec, outputs, seed_node
+                    eqn_plan, frame, resolver, spec, outputs, seed_node, activity
                 )
             else:
                 raise AssertionError(f"unsupported nested spec {spec!r}")
@@ -801,7 +858,8 @@ def _backprop_tagged_plan(
             )
 
         for atom, demand in zip(eqn.invars, inputs, strict=True):
-            _add_tagged(demands, atom, demand)
+            if is_active(atom):
+                _add_tagged(demands, atom, demand)
 
     return JaxprTaggedTrace(
         demands=demands,
@@ -974,6 +1032,7 @@ def _tagged_trace_for_blocks(
     resolver: ConcreteResolver,
     contributions: ContributionTrace,
     blocks: tuple[ContributionBlock, ...],
+    coordinate_inputs: tuple[int, ...],
 ) -> JaxprTaggedTrace:
     seed_pairs: dict[
         ValueRef,
@@ -1005,7 +1064,15 @@ def _tagged_trace_for_blocks(
         for value, (rows, labels) in seed_pairs.items()
     ]
 
-    return _backprop_tagged_plan(plan, frame, resolver, _build_tagged_seed_tree(seeds))
+    return _backprop_tagged_plan(
+        plan,
+        frame,
+        resolver,
+        _build_tagged_seed_tree(seeds),
+        input_activity=tuple(
+            i in coordinate_inputs for i in range(len(plan.jaxpr.invars))
+        ),
+    )
 
 
 def plan_tagged_block_coordinate_incidence(
@@ -1027,6 +1094,7 @@ def plan_tagged_block_coordinate_incidence(
         resolver,
         contributions,
         blocks,
+        form.coordinate_input_indices,
     )
     matrices: dict[str, sps.csr_matrix] = {}
 

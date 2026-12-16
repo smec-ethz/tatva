@@ -11,7 +11,7 @@ from tatva.tracer.program.derivatives import DerivativeTrace, trace_form_derivat
 from tatva.tracer.program.incidence import (
     BlockDofIncidence,
     generate_contribution_blocks,
-    plan_tagged_block_dof_incidence,
+    plan_tagged_block_coordinate_incidence,
 )
 from tatva.tracer.program.materialize import JaxprInstance, materialize_plan
 
@@ -39,13 +39,16 @@ def incidence(
         functional._plan,
         unavailable_inputs=functional._form.coordinate_input_indices,
     )
-    return plan_tagged_block_dof_incidence(
+    incidence = plan_tagged_block_coordinate_incidence(
         functional._plan,
         frame,
         resolver,
         functional._contributions,
         blocks=blocks,
+        form=functional._form,
     )
+    column = next(c for c in functional._form.coordinates if c.role.is_column)
+    return incidence.coordinate(column.name)
 
 
 @functools.cache

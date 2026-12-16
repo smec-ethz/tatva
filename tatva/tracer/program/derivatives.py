@@ -87,7 +87,11 @@ from tatva.tracer.core.nested import (
 )
 from tatva.tracer.core.registry import SEMANTICS
 from tatva.tracer.core.route_fragments import RouteRequest
-from tatva.tracer.core.semantics import OperationSemantics, RuleContext
+from tatva.tracer.core.semantics import (
+    OperationSemantics,
+    RuleContext,
+    SparsityOnlySemantics,
+)
 from tatva.tracer.helpers import _shape_of
 from tatva.tracer.program.analysis import EqnPlan, JaxprPlan, analyze
 from tatva.tracer.program.concrete_resolver import ConcreteFrame, ConcreteResolver
@@ -142,6 +146,8 @@ def _batch_union_dependencies(
 
 @dataclass(frozen=True)
 class JaxprDerivativeTrace:
+    """Inactive equations have empty output supports and no nested trace."""
+
     dependencies: dict[Var, DependencySet]
     output_deps: tuple[DependencySet, ...]
     nested: dict[int, AnyNestedInvocation[JaxprDerivativeTrace]]
@@ -405,7 +411,16 @@ def _trace_jaxpr(
 
         input_eqn_deps = tuple(dependency_of(atom) for atom in eqn.invars)
 
-        if eqn_plan.nested is None:
+        # An empty support cannot generate interactions. Concrete operands
+        # needed later (e.g. gather indices) remain available via the resolver.
+        # Opaque sparsity-only rules also report their support limitations.
+        if all(dep.csr.nnz == 0 for dep in input_eqn_deps) and not isinstance(
+            SEMANTICS.get(eqn.primitive), SparsityOnlySemantics
+        ):
+            output_deps = tuple(
+                DependencySet.empty(_shape_of(atom), n_symbols) for atom in eqn.outvars
+            )
+        elif eqn_plan.nested is None:
             output_deps = _trace_ordinary_eqn(
                 eqn_plan=eqn_plan,
                 frame=frame,
